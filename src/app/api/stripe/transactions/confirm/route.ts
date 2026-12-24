@@ -40,24 +40,92 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: error.message }, { status: 500 });
     }
 
+    // Cauzione = impegno (pre-autorizzazione): autorizzata = trattenuta sulla carta, nessun addebito.
+    // La voce Prima Nota resta "scheduled" (trattenuta aperta, da rilasciare/incassare a fine soggiorno):
+    // aggiorna solo lo stato cauzione della prenotazione.
+    if (pi.status === "requires_capture" && (pi.metadata?.reason === "Cauzione Danni" || data?.capture_method === "manual")) {
+      const { data: linkedDeposit } = await supabase
+        .from("cash_transactions")
+        .select("id, booking_id")
+        .eq("stripe_payment_intent_id", payment_intent_id)
+        .eq("status", "scheduled")
+        .maybeSingle();
+      const bookingId = linkedDeposit?.booking_id || pi.metadata?.booking_id;
+      if (bookingId) {
+        await supabase.from("bookings").update({ deposit_status: "authorized" }).eq("id", bookingId);
+      }
+    }
+
+    // Pagamento riuscito di una transazione Stripe collegata a una voce di Prima Nota (creata dal gestionale):
+    // marca la voce come incassata e conferma la prenotazione se era una Caparra
+    if (pi.status === "succeeded" && !pi.metadata?.tx_ids) {
+      const { data: linkedTx } = await supabase
+        .from("cash_transactions")
+        .select("id, reason, booking_id")
+        .eq("stripe_payment_intent_id", payment_intent_id)
+        .eq("status", "scheduled")
+        .maybeSingle();
+      if (linkedTx) {
+        await supabase.from("cash_transactions").update({ status: "confirmed" }).eq("id", linkedTx.id);
+        if (linkedTx.reason === "Caparra" && (linkedTx.booking_id || pi.metadata?.booking_id)) {
+          await confirmBookingFromDeposit(linkedTx.booking_id || pi.metadata.booking_id, req.headers.get("origin") || undefined);
+        }
+      }
+    }
+
     // Pagamento riuscito: registra come incassati i movimenti di Prima Nota inclusi nel pagamento online
-    if (pi.status === "succeeded" && pi.metadata?.tx_ids) {
-      const ids = pi.metadata.tx_ids.split(",").filter(Boolean);
-      if (ids.length > 0) {
+    // (per il pagamento aggregato "Paga" i tx_ids sono nei metadata del PaymentIntent; per le voci Stripe
+    // create dal gestionale la voce Prima Nota è collegata tramite stripe_payment_intent_id).
+    if (pi.status === "succeeded") {
+      const ids = (pi.metadata?.tx_ids || "").split(",").filter(Boolean);
+      const idsToConfirm = new Set<string>(ids);
+      const { data: byPi, error: byPiErr } = await supabase
+        .from("cash_transactions")
+        .select("id, reason, booking_id")
+        .eq("stripe_payment_intent_id", payment_intent_id)
+        .eq("status", "scheduled");
+      if (byPiErr) {
+        console.error("[stripe/transactions/confirm] lookup linked tx failed", byPiErr);
+      } else if (byPi?.length) {
+        byPi.forEach((t: any) => idsToConfirm.add(t.id));
+      } else {
+        // Fallback per voci create con link Stripe (nessun collegamento diretto al PI): stessa booking,
+        // metodologia Stripe, stesso importo e causale
+        const bookingId = pi.metadata?.booking_id;
+        const amount = pi.amount / 100;
+        if (bookingId) {
+          const { data: candidates } = await supabase
+            .from("cash_transactions")
+            .select("id, reason, amount, payment_method, booking_id")
+            .eq("booking_id", bookingId)
+            .eq("status", "scheduled")
+            .eq("payment_method", "Stripe");
+          const match = (candidates || []).find((t: any) =>
+            Math.abs(Number(t.amount) - amount) < 0.01 &&
+            (!pi.metadata?.reason || t.reason === pi.metadata.reason)
+          );
+          if (match) idsToConfirm.add(match.id);
+        }
+      }
+
+      if (idsToConfirm.size > 0) {
+        const idList = Array.from(idsToConfirm);
         const { error: ctError } = await supabase
           .from("cash_transactions")
           .update({ status: "confirmed" })
-          .in("id", ids)
+          .in("id", idList)
           .eq("status", "scheduled");
         if (ctError) console.error("[stripe/transactions/confirm] cash_transactions update failed", ctError);
 
         // Se tra i movimenti pagati c'è la Caparra, conferma la prenotazione ed invia email
         const { data: paidTxs } = await supabase
           .from("cash_transactions")
-          .select("reason")
-          .in("id", ids);
-        if (paidTxs?.some(tx => tx.reason === "Caparra") && pi.metadata.booking_id) {
-          await confirmBookingFromDeposit(pi.metadata.booking_id, req.headers.get("origin") || undefined);
+          .select("reason, booking_id, payment_method")
+          .in("id", idList);
+        const caparra = (paidTxs || []).find((tx: any) => tx.reason === "Caparra");
+        if (caparra) {
+          const bId = caparra.booking_id || pi.metadata?.booking_id;
+          if (bId) await confirmBookingFromDeposit(bId, req.headers.get("origin") || undefined);
         }
       }
     }

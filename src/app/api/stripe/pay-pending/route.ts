@@ -20,25 +20,21 @@ export async function POST(req: NextRequest) {
 
     if (!booking) return NextResponse.json({ error: "Prenotazione non trovata" }, { status: 404 });
 
-    const { data: property } = await supabase
-      .from("properties")
-      .select("deposit_method")
-      .eq("id", booking.property_id)
-      .single();
-
     const { data: pending } = await supabase
       .from("cash_transactions")
       .select("*")
       .eq("booking_id", booking_id)
       .eq("status", "scheduled");
 
-    // Se la cauzione è gestita via pre-autorizzazione Stripe, escludila dal saldo online
-    const depositMethod = property?.deposit_method || "cash";
-    const due = (pending || []).filter(p => Number(p.amount) > 0 && !(p.reason === "Cauzione Danni" && depositMethod === "stripe"));
+    // La cauzione non è un pagamento (è un impegno/pre-autorizzazione): escludila sempre dal saldo online.
+    // Le voci Stripe collegate a un proprio PaymentIntent creato dal gestionale si pagano singolarmente,
+    // non vanno aggregate in questo pagamento.
+    const allDue = (pending || []).filter(p => Number(p.amount) > 0 && p.reason !== "Cauzione Danni");
+    const due = allDue.filter(p => !(p.payment_method === "Stripe" && p.stripe_payment_intent_id));
     const total = due.reduce((sum, p) => sum + Number(p.amount), 0);
 
     if (due.length === 0 || total <= 0) {
-      return NextResponse.json({ error: "Nessun pagamento in sospeso" }, { status: 400 });
+      return NextResponse.json({ error: "Nessun pagamento aggregabile in sospeso" }, { status: 400 });
     }
 
     const reason = due.map(p => p.reason || "Pagamento").join(" + ");

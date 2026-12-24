@@ -147,7 +147,9 @@ export default function StripePayPage({ params }: { params: Promise<{ id: string
     );
   }
 
-  if (piInfo?.status !== "requires_payment_method") {
+  const preAuthStatus = piInfo?.status === "requires_capture";
+
+  if (piInfo?.status !== "requires_payment_method" && !preAuthStatus) {
     const statusLabels: Record<string, string> = {
       succeeded: "Completato",
       canceled: "Annullata",
@@ -171,6 +173,34 @@ export default function StripePayPage({ params }: { params: Promise<{ id: string
     );
   }
 
+  // Cauzione già autorizzata (pre-autorizzazione attiva): nessun addebito, solo impegno sulla carta
+  if (preAuthStatus) {
+    return (
+      <div className="min-h-screen bg-gray-50 flex items-center justify-center p-4">
+        <div className="w-full max-w-md bg-white rounded-2xl shadow-xl overflow-hidden border border-gray-100">
+          <div className="bg-blue-600 px-6 py-6 text-center text-white relative">
+            <ShieldCheck className="w-10 h-10 mx-auto mb-2 opacity-90" />
+            <h2 className="text-xl font-bold">{piInfo?.reason || "Cauzione Danni"}</h2>
+            <p className="text-blue-100 text-sm mt-1">
+              Pre-autorizzazione attiva di €{piInfo?.amount?.toFixed(2)} — nessun addebito
+            </p>
+          </div>
+          <div className="p-5 space-y-4">
+            <BookingCard booking={piInfo?.booking} />
+            <div className="flex items-center gap-2 text-purple-700 bg-purple-50 border border-purple-100 p-3 rounded-xl text-sm">
+              <CheckCircle2 className="w-5 h-5 shrink-0" /> Impegno registrato sulla carta. Verrà rilasciato al termine del soggiorno, salvo danni.
+            </div>
+            {piInfo?.booking?.id && (
+              <a href={`/guest/${piInfo.booking.id}`} className="w-full inline-flex items-center justify-center gap-1 text-blue-600 font-bold hover:underline text-sm">
+                <Home className="w-3.5 h-3.5" /> Torna al portale ospite
+              </a>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-gray-50 flex items-center justify-center p-4">
       <div className="w-full max-w-md bg-white rounded-2xl shadow-xl overflow-hidden border border-gray-100">
@@ -184,7 +214,7 @@ export default function StripePayPage({ params }: { params: Promise<{ id: string
           <h2 className="text-xl font-bold">{piInfo?.reason || "Cauzione Danni"}</h2>
           <p className="text-blue-100 text-sm mt-1">
             {piInfo?.capture_method === "manual"
-              ? `Pre-autorizzazione di €${piInfo?.amount?.toFixed(2)} — nessun addebito ora`
+              ? `Impegno di €${piInfo?.amount?.toFixed(2)} — nessun addebito ora`
               : `Pagamento di €${piInfo?.amount?.toFixed(2)} tramite Stripe`}
           </p>
         </div>

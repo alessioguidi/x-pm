@@ -47,8 +47,8 @@ export async function POST(req: NextRequest) {
 
     const value = Number(amount);
     if (!value || value <= 0) return NextResponse.json({ error: "Importo non valido" }, { status: 400 });
-    if (!guest_name) return NextResponse.json({ error: "Nome ospite richiesto" }, { status: 400 });
-    if (!guest_email) return NextResponse.json({ error: "Email ospite richiesta" }, { status: 400 });
+    if (!booking_id && !guest_name) return NextResponse.json({ error: "Nome ospite richiesto" }, { status: 400 });
+    if (!booking_id && !guest_email) return NextResponse.json({ error: "Email ospite richiesta" }, { status: 400 });
 
     let effectivePropertyId = property_id || null;
     let effectiveGuestName = guest_name;
@@ -57,7 +57,7 @@ export async function POST(req: NextRequest) {
     if (booking_id) {
       const { data: booking, error: bkError } = await supabase
         .from("bookings")
-        .select("id, guest_name, guest_email, property_id, organization_id")
+        .select("id, guest_name, guest_email, property_id, organization_id, contact_id")
         .eq("id", booking_id)
         .single();
 
@@ -65,9 +65,24 @@ export async function POST(req: NextRequest) {
       if (booking.organization_id !== orgId) return NextResponse.json({ error: "Prenotazione non autorizzata" }, { status: 403 });
 
       effectivePropertyId = booking.property_id;
-      effectiveGuestName = booking.guest_name || guest_name;
-      effectiveGuestEmail = booking.guest_email || guest_email;
+
+      // Preferisci i dati del contatto CRM collegato (sempre aggiornati dal CRM)
+      let contact: any = null;
+      if ((booking as any).contact_id) {
+        const { data: c } = await supabase
+          .from("contacts")
+          .select("first_name, last_name, email")
+          .eq("id", (booking as any).contact_id)
+          .maybeSingle();
+        contact = c;
+      }
+      const contactName = contact ? `${contact.first_name || ""} ${contact.last_name || ""}`.trim() : "";
+      effectiveGuestName = contactName || booking.guest_name || guest_name;
+      effectiveGuestEmail = contact?.email || booking.guest_email || guest_email;
     }
+
+    if (!effectiveGuestName) return NextResponse.json({ error: "Nome ospite richiesto" }, { status: 400 });
+    if (!effectiveGuestEmail) return NextResponse.json({ error: "Email ospite richiesta" }, { status: 400 });
 
     const pi = await stripe.paymentIntents.create({
       amount: Math.round(value * 100),

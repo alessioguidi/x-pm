@@ -50,6 +50,13 @@ export default function BookingFinancials({ booking: initialBooking, onBookingUp
   });
   const [saving, setSaving] = useState(false);
 
+  // ── Modifica pagamento esistente ──
+  const [editingPaymentId, setEditingPaymentId] = useState<string | null>(null);
+  const [editPayment, setEditPayment] = useState<any>({ amount: "", payment_method: "Contante", reason: "Saldo", notes: "", payment_date: "" });
+  const [savingEdit, setSavingEdit] = useState(false);
+  const paymentReasons = ["Caparra", "Saldo", "Tassa Soggiorno", "Cauzione Danni", "Servizi Extra", "Pulizie", "Altro"];
+  const paymentMethods = ["Contante", "Bonifico", "Bonifico Immediato", "Stripe"];
+
   useEffect(() => {
     fetchPayments();
     fetchPropertyExtras();
@@ -197,12 +204,43 @@ export default function BookingFinancials({ booking: initialBooking, onBookingUp
       reason: newPayment.reason, notes: newPayment.notes, 
       status: isCompleted ? 'confirmed' : 'scheduled',
       transaction_type: isCaparra ? 'deposit_collection' : 'stay_balance',
-      created_at: newPayment.payment_date ? new Date(newPayment.payment_date).toISOString() : new Date().toISOString(),
+      created_at: newPayment.payment_date ? new Date(newPayment.payment_date + 'T12:00:00').toISOString() : new Date().toISOString(),
       staff_member_id: !isCompleted && newPayment.staff_member_id ? newPayment.staff_member_id : null
     }).select().single();
 
     if (error) { toast.error("Errore salvataggio!"); }
     else {
+      // Pagamento Stripe da incassare: crea il PaymentIntent e collega la voce al piano di pagamento (visibile anche al cliente nel portale)
+      if (!isCompleted && newPayment.payment_method === 'Stripe' && insertedPayment) {
+        try {
+          const { data: sess } = await supabase.auth.getSession();
+          // La Cauzione Danni è un impegno (pre-autorizzazione, nessun addebito) da rilasciare a fine soggiorno
+          const isDeposit = newPayment.reason === 'Cauzione Danni';
+          const res = await fetch('/api/stripe/transactions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sess.session?.access_token}` },
+            body: JSON.stringify({
+              booking_id: booking.id,
+              amount: Number(newPayment.amount),
+              reason: newPayment.reason || 'Pagamento',
+              capture_method: isDeposit ? 'manual' : 'automatic',
+            }),
+          });
+          const data = await res.json();
+          if (res.ok && data.transaction) {
+            await supabase.from('cash_transactions').update({
+              stripe_payment_intent_id: data.transaction.payment_intent_id,
+              stripe_payment_link: data.payment_link,
+              payment_method: 'Stripe',
+            }).eq('id', insertedPayment.id);
+          } else {
+            toast.error("Pagamento salvato ma il link Stripe non è stato creato");
+          }
+        } catch (e) {
+          console.error("Creazione pagamento Stripe fallita", e);
+          toast.error("Pagamento salvato ma il link Stripe non è stato creato");
+        }
+      }
       toast.success("Voce Prima Nota registrata!");
       setShowNewPayment(false);
       setNewPayment({ ...newPayment, amount: "", notes: "", status: "confirmed", staff_member_id: "" });
@@ -212,6 +250,32 @@ export default function BookingFinancials({ booking: initialBooking, onBookingUp
   };
 
   const handleConfirmPayment = async (id: string) => {
+    const target = payments.find(p => p.id === id);
+    if (target?.reason === 'Cauzione Danni') {
+      // Cauzione = impegno: confermare l'incasso significa addebitarla davvero (es. per danni).
+      if (!window.confirm("Stai per ADDEBITARE realmente la cauzione alla carta dell'ospite (es. per danni). Normalmente la cauzione viene solo autorizzata e rilasciata a fine soggiorno. Confermi l'addebito?")) return;
+
+      if (target.payment_method === 'Stripe' && target.stripe_payment_intent_id) {
+        toast.loading("Addebito cauzione in corso...", { id: 'confirmPay' });
+        const { data } = await supabase.auth.getSession();
+        const res = await fetch("/api/stripe/deposit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${data.session?.access_token}` },
+          body: JSON.stringify({ action: "capture", payment_intent_id: target.stripe_payment_intent_id, booking_id: booking.id }),
+        });
+        if (res.ok) { toast.success("Cauzione addebitata!", { id: 'confirmPay' }); fetchPayments(); onBookingUpdate?.(); }
+        else toast.error("Errore addebito cauzione", { id: 'confirmPay' });
+        return;
+      }
+
+      // Cauzione in contante/altro: marca come incassata
+      toast.loading("Conferma in corso...", { id: 'confirmPay' });
+      const { error } = await supabase.from('cash_transactions').update({ status: 'confirmed' }).eq('id', id);
+      if (error) toast.error("Errore conferma", { id: 'confirmPay' });
+      else { toast.success("Cauzione incassata!", { id: 'confirmPay' }); fetchPayments(); }
+      return;
+    }
+
     toast.loading("Conferma in corso...", { id: 'confirmPay' });
     const { data } = await supabase.auth.getSession();
     const res = await fetch(`/api/payments/${id}/confirm`, {
@@ -223,19 +287,27 @@ export default function BookingFinancials({ booking: initialBooking, onBookingUp
 
   const handleReturnDeposit = async (payment: any) => {
     const bookingId = booking.id;
-    if (booking.deposit_status === "authorized" && booking.stripe_payment_intent_id) {
-      if (!confirm("Restituire la cauzione? La pre-autorizzazione Stripe verrà annullata.")) return;
+    // PaymentIntent della cauzione: dalla voce Prima Nota (collegamento esplicito) o dalla booking (pre-autorizzazione)
+    const depositPi: string | null = payment.stripe_payment_intent_id || booking.stripe_payment_intent_id || null;
+    const isPreAuth = booking.deposit_status === "authorized" || payment.status === "scheduled" || payment.capture_method === "manual";
+    if (depositPi && isPreAuth) {
+      if (!confirm("Rilasciare la cauzione? La pre-autorizzazione Stripe verrà annullata (nessun addebito) e la voce verrà rimossa.")) return;
       toast.loading("Rilascio pre-autorizzazione...", { id: "ret" });
       const { data } = await supabase.auth.getSession();
       const res = await fetch("/api/stripe/deposit", {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${data.session?.access_token}` },
-        body: JSON.stringify({ action: "release", payment_intent_id: booking.stripe_payment_intent_id, booking_id: bookingId }),
+        body: JSON.stringify({ action: "release", payment_intent_id: depositPi, booking_id: bookingId }),
       });
       if (!res.ok) { toast.error("Errore rilascio", { id: "ret" }); return; }
-      await supabase.from("cash_transactions").update({ status: "cancelled" }).eq("id", payment.id);
-      toast.success("Cauzione restituita!", { id: "ret" });
-    } else {
+      // La route rimuove la voce cauzione dalla Prima Nota; per sicurezza rimuoviamo anche questa se ancora presente
+      await supabase.from("cash_transactions").delete().eq("id", payment.id).eq("status", "scheduled");
+      toast.success("Cauzione rilasciata: nessun addebito!", { id: "ret" });
+      fetchPayments();
+      onBookingUpdate?.();
+      return;
+    }
+    {
       if (!confirm("Registrare l'uscita di cassa per la restituzione della cauzione?")) return;
       toast.loading("Registrazione...", { id: "ret" });
       const { error } = await supabase.from("cash_transactions").insert({
@@ -256,10 +328,64 @@ export default function BookingFinancials({ booking: initialBooking, onBookingUp
     fetchPayments();
   };
 
+  const startEditPayment = (p: any) => {
+    const d = p.created_at ? new Date(p.created_at) : new Date();
+    const localDate = new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().split('T')[0];
+    setEditingPaymentId(p.id);
+    setEditPayment({
+      amount: String(p.amount ?? ""),
+      payment_method: getValidPaymentMethod(p.payment_method),
+      reason: paymentReasons.includes(p.reason) ? p.reason : (p.reason || "Altro"),
+      notes: p.notes || "",
+      payment_date: localDate,
+    });
+  };
+
+  const handleSaveEditPayment = async (p: any) => {
+    const amount = Number(editPayment.amount);
+    if (!editPayment.amount || !Number.isFinite(amount) || amount <= 0) return toast.error("Inserisci un importo valido");
+    setSavingEdit(true);
+
+    const patch: any = {
+      amount,
+      payment_method: editPayment.payment_method,
+      reason: editPayment.reason,
+      notes: editPayment.notes,
+      created_at: editPayment.payment_date ? new Date(editPayment.payment_date + 'T12:00:00').toISOString() : p.created_at,
+    };
+    // Mantieni coerente il tipo movimento con la causale modificata
+    if (editPayment.reason === 'Caparra') patch.transaction_type = 'deposit_collection';
+    else if (p.transaction_type === 'deposit_collection') patch.transaction_type = 'stay_balance';
+
+    const { error } = await supabase.from('cash_transactions').update(patch).eq('id', p.id);
+    if (error) {
+      toast.error("Errore salvataggio pagamento");
+    } else {
+      // Se il pagamento è collegato a una transazione Stripe, aggiorna descrizione e importo sul PaymentIntent
+      if (p.stripe_payment_intent_id) {
+        try {
+          const { data: sess } = await supabase.auth.getSession();
+          await fetch(`/api/stripe/transactions/${encodeURIComponent("pi:" + p.stripe_payment_intent_id)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sess.session?.access_token}` },
+            body: JSON.stringify({ description: editPayment.reason, amount, notes: editPayment.notes, payment_method: editPayment.payment_method }),
+          });
+        } catch (e) {
+          console.error("Aggiornamento Stripe fallito", e);
+        }
+      }
+      toast.success("Pagamento aggiornato!");
+      setEditingPaymentId(null);
+      fetchPayments();
+      onBookingUpdate?.();
+    }
+    setSavingEdit(false);
+  };
+
   const handleRemovePayment = async (id: string) => {
     if (!window.confirm("Cancellare questo pagamento dalla Prima Nota?")) return;
     const { error } = await supabase.from('cash_transactions').delete().eq('id', id);
-    if (!error) { fetchPayments(); }
+    if (!error) { fetchPayments(); onBookingUpdate?.(); }
   };
 
   const handleVoidPayment = async (id: string) => {
@@ -490,6 +616,9 @@ export default function BookingFinancials({ booking: initialBooking, onBookingUp
           <div className="flex gap-2">
             <button onClick={handleRegeneratePayments} className="text-xs font-bold bg-orange-100 text-orange-700 px-3 py-2 rounded hover:bg-orange-200">Rigenera</button>
             <button onClick={() => setShowNewPayment(!showNewPayment)} className="text-xs font-bold bg-orange-200 text-orange-800 px-3 py-2 rounded hover:bg-orange-300">+ Aggiungi</button>
+            <datalist id="payment-methods-list">
+              {paymentMethods.map(m => <option key={m} value={m} />)}
+            </datalist>
           </div>
         </div>
 
@@ -504,12 +633,66 @@ export default function BookingFinancials({ booking: initialBooking, onBookingUp
               const isCancelled = p.status === 'cancelled';
               return (
                 <div key={p.id} className={`p-2 rounded shadow-sm border flex flex-col gap-2 text-xs ${isPending ? (isCancelled ? 'bg-red-50 border-red-200' : 'bg-yellow-50 border-yellow-200') : 'bg-white border-orange-100'}`}>
+                  {editingPaymentId === p.id ? (
+                    <div className="space-y-2">
+                      <div className="flex gap-2">
+                        <div className="flex-1">
+                          <label className="text-[10px] font-bold uppercase text-gray-500">Importo</label>
+                          <input type="number" step="0.01" min="0" className="w-full text-sm p-2 border rounded bg-white"
+                            value={editPayment.amount} onChange={e => setEditPayment({ ...editPayment, amount: e.target.value })} />
+                        </div>
+                        <div className="flex-1">
+                          <label className="text-[10px] font-bold uppercase text-gray-500">Data Pagamento</label>
+                          <input type="date" className="w-full text-sm p-2 border rounded bg-white"
+                            value={editPayment.payment_date} onChange={e => setEditPayment({ ...editPayment, payment_date: e.target.value })} />
+                        </div>
+                      </div>
+                      <div className="flex gap-2">
+                        <div className="flex-1">
+                          <label className="text-[10px] font-bold uppercase text-gray-500">Causale</label>
+                          <select className="w-full text-sm p-2 border rounded bg-white" value={editPayment.reason} onChange={e => setEditPayment({ ...editPayment, reason: e.target.value })}>
+                            {!paymentReasons.includes(editPayment.reason) && <option>{editPayment.reason}</option>}
+                            {paymentReasons.map(r => <option key={r}>{r}</option>)}
+                          </select>
+                        </div>
+                        <div className="flex-1">
+                          <label className="text-[10px] font-bold uppercase text-gray-500">Metodo</label>
+                          <select className="w-full text-sm p-2 border rounded bg-white" value={editPayment.payment_method} onChange={e => setEditPayment({ ...editPayment, payment_method: e.target.value })}>
+                            {paymentMethods.map(m => <option key={m}>{m}</option>)}
+                          </select>
+                        </div>
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-bold uppercase text-gray-500">Descrizione / Note</label>
+                        <input type="text" className="w-full text-sm p-2 border rounded bg-white" placeholder="Descrizione (opzionale)"
+                          value={editPayment.notes} onChange={e => setEditPayment({ ...editPayment, notes: e.target.value })} />
+                      </div>
+                      <div className="flex gap-2 justify-end">
+                        <button onClick={() => setEditingPaymentId(null)} className="text-[10px] font-bold text-gray-600 bg-gray-100 px-3 py-2 rounded hover:bg-gray-200 flex items-center gap-1">
+                          <X className="w-3 h-3" /> Annulla
+                        </button>
+                        <button onClick={() => handleSaveEditPayment(p)} disabled={savingEdit} className="text-[10px] font-bold text-white bg-emerald-600 px-3 py-2 rounded hover:bg-emerald-700 flex items-center gap-1">
+                          <Check className="w-3 h-3" /> {savingEdit ? 'Salvo...' : 'Salva'}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
                   <div className="flex justify-between items-start">
                     <div>
-                      <p className={`font-bold ${isPending ? (isCancelled ? 'text-red-700' : 'text-yellow-800') : 'text-gray-800'} flex items-center`}>
-                        {isCancelled ? '🔄 Stornato' : isPending ? '⏳ Da Incassare' : '✅'} - {formatDateStr(p.created_at)} - {formatCurrency(p.amount)}
-                      </p>
-                      <p className={isPending ? (isCancelled ? 'text-red-600' : 'text-yellow-700') : 'text-gray-500'}>{p.reason} via {p.payment_method} {p.notes && `(${p.notes})`}</p>
+                      {(() => {
+                        const isDeposit = p.reason === 'Cauzione Danni';
+                        const label = isCancelled ? '🔄 Stornato' : (isDeposit && isPending) ? '🔒 Cauzione trattenuta (impegno, non addebito)' : isPending ? '⏳ Da Incassare' : '✅';
+                        const labelCls = isCancelled ? 'text-red-700' : isPending ? (isDeposit ? 'text-purple-700' : 'text-yellow-800') : 'text-gray-800';
+                        const subCls = isCancelled ? 'text-red-600' : isPending ? (isDeposit ? 'text-purple-600' : 'text-yellow-700') : 'text-gray-500';
+                        return (
+                          <>
+                            <p className={`font-bold ${labelCls} flex items-center`}>
+                              {label} - {formatDateStr(p.created_at)} - {formatCurrency(p.amount)}
+                            </p>
+                            <p className={subCls}>{p.reason} via {p.payment_method} {p.notes && `(${p.notes})`}</p>
+                          </>
+                        );
+                      })()}
                       {isPending && p.staff_member_id && (
                         <p className="text-yellow-600 mt-1 font-semibold text-[10px] uppercase">
                           Assegnato a: {staffList.find(s => s.id === p.staff_member_id)?.name || 'Sconosciuto'}
@@ -517,20 +700,35 @@ export default function BookingFinancials({ booking: initialBooking, onBookingUp
                       )}
                     </div>
                     <div className="flex flex-col items-end gap-2">
-                      {!isPending && <button onClick={() => handleVoidPayment(p.id)} className="text-[10px] font-bold text-amber-600 hover:text-amber-800 bg-amber-50 px-2 py-0.5 rounded hover:bg-amber-100">Annulla</button>}
-                      <button onClick={() => handleRemovePayment(p.id)} className="text-red-400 hover:text-red-600"><Trash2 className="w-5 h-5"/></button>
-                      {!isPending && p.reason === "Cauzione Danni" && (
-                        <button onClick={() => handleReturnDeposit(p)} className="bg-purple-500 text-white px-3 py-2 rounded text-[10px] font-bold shadow-sm hover:bg-purple-600 uppercase flex items-center gap-1">
-                          <Undo2 className="w-3 h-3" /> Restituisci
-                        </button>
-                      )}
-                      {isPending && (
-                        <button onClick={() => handleConfirmPayment(p.id)} className="bg-emerald-500 text-white px-3 py-2 rounded text-[10px] font-bold shadow-sm hover:bg-emerald-600 uppercase">
-                          {isCancelled ? 'Ri-Conferma Incasso' : 'Conferma Incasso'}
-                        </button>
+                      <div className="flex items-center gap-1">
+                        <button onClick={() => startEditPayment(p)} title="Modifica pagamento" className="text-gray-400 hover:text-blue-600 p-0.5"><Edit2 className="w-4 h-4"/></button>
+                        {!isPending && <button onClick={() => handleVoidPayment(p.id)} className="text-[10px] font-bold text-amber-600 hover:text-amber-800 bg-amber-50 px-2 py-0.5 rounded hover:bg-amber-100">Annulla</button>}
+                        <button onClick={() => handleRemovePayment(p.id)} className="text-red-400 hover:text-red-600"><Trash2 className="w-5 h-5"/></button>
+                      </div>
+                      {p.reason === "Cauzione Danni" ? (
+                        <>
+                          {p.status !== 'cancelled' && p.status !== 'completed' && (
+                            <button onClick={() => handleReturnDeposit(p)} className="bg-purple-500 text-white px-3 py-2 rounded text-[10px] font-bold shadow-sm hover:bg-purple-600 uppercase flex items-center gap-1">
+                              <Undo2 className="w-3 h-3" /> {isPending ? 'Rilascia' : 'Restituisci'}
+                            </button>
+                          )}
+                          {/* Incasso reale della cauzione: solo se addebitata (danni). Per Stripe non autorizzato serve prima l'autorizzazione. */}
+                          {isPending && !isCancelled && (
+                            <button onClick={() => handleConfirmPayment(p.id)} title="Addebita la cauzione (es. danni)" className="bg-emerald-50 text-emerald-700 border border-emerald-200 px-3 py-2 rounded text-[10px] font-bold shadow-sm hover:bg-emerald-100 uppercase">
+                              Incassa cauzione
+                            </button>
+                          )}
+                        </>
+                      ) : (
+                        isPending && (
+                          <button onClick={() => handleConfirmPayment(p.id)} className="bg-emerald-500 text-white px-3 py-2 rounded text-[10px] font-bold shadow-sm hover:bg-emerald-600 uppercase">
+                            {isCancelled ? 'Ri-Conferma Incasso' : 'Conferma Incasso'}
+                          </button>
+                        )
                       )}
                     </div>
                   </div>
+                  )}
                 </div>
               );
             })}
@@ -568,7 +766,7 @@ export default function BookingFinancials({ booking: initialBooking, onBookingUp
                 <label className="text-[10px] font-bold uppercase text-gray-500">Causale</label>
                 <select className="w-full text-sm p-2.5 border rounded" value={newPayment.reason} onChange={e => setNewPayment({ ...newPayment, reason: e.target.value })}>
                   <option>Caparra</option><option>Saldo</option><option>Tassa Soggiorno</option>
-                  <option>Cauzione Danni</option><option>Servizi Extra</option><option>Altro</option>
+                  <option>Cauzione Danni</option><option>Servizi Extra</option><option>Pulizie</option><option>Altro</option>
                 </select>
               </div>
             </div>
@@ -587,6 +785,11 @@ export default function BookingFinancials({ booking: initialBooking, onBookingUp
             <div>
               <input type="text" className="w-full text-sm p-2.5 border rounded" placeholder="Note (opzionale)" value={newPayment.notes} onChange={e => setNewPayment({ ...newPayment, notes: e.target.value })} />
             </div>
+            {newPayment.status === 'scheduled' && newPayment.payment_method === 'Stripe' && (
+              <p className="text-[10px] text-blue-600 bg-blue-50 border border-blue-100 rounded p-2">
+                Verrà creata una transazione Stripe: il cliente potrà vedere e pagare questa voce nel portale prenotazione.
+              </p>
+            )}
             <button onClick={handleAddPayment} disabled={saving} className="w-full text-xs font-bold text-white bg-orange-500 py-2.5 rounded hover:bg-orange-600">Salva Pagamento</button>
           </div>
         )}

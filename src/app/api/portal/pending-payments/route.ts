@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import { stripe } from "@/utils/stripe/server";
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -13,30 +14,164 @@ export async function GET(req: NextRequest) {
 
     const { data: booking } = await supabase
       .from("bookings")
-      .select("property_id")
+      .select("property_id, deposit_status")
       .eq("id", bookingId)
       .single();
 
     if (!booking) return NextResponse.json({ error: "Prenotazione non trovata" }, { status: 404 });
 
-    const { data: property } = await supabase
-      .from("properties")
-      .select("deposit_method")
-      .eq("id", booking.property_id)
-      .single();
+    // Fallback progressivo: alcune colonne (payment_date, stripe_*) possono non esistere nel DB
+    const pendingQuery = async () => {
+      const base = () => supabase
+        .from("cash_transactions")
+        .select("id, reason, amount, payment_method, notes, created_at")
+        .eq("booking_id", bookingId)
+        .eq("status", "scheduled")
+        .order("created_at", { ascending: true });
+      const withPaymentDate = () => supabase
+        .from("cash_transactions")
+        .select("id, reason, amount, payment_method, notes, created_at, payment_date")
+        .eq("booking_id", bookingId)
+        .eq("status", "scheduled")
+        .order("created_at", { ascending: true });
+      const full = await supabase
+        .from("cash_transactions")
+        .select("id, reason, amount, payment_method, notes, created_at, payment_date, stripe_payment_intent_id, stripe_payment_link")
+        .eq("booking_id", bookingId)
+        .eq("status", "scheduled")
+        .order("created_at", { ascending: true });
+      if (!full.error) return full;
+      const mid = await withPaymentDate();
+      if (!mid.error) return mid;
+      // Colonne Stripe/payment_date non ancora migrate: fallback senza collegamento
+      return base();
+    };
 
-    const { data: pending } = await supabase
-      .from("cash_transactions")
-      .select("id, reason, amount")
-      .eq("booking_id", bookingId)
-      .eq("status", "scheduled")
-      .order("created_at", { ascending: true });
+    const [pendingRes, stripeRes] = await Promise.all([
+      pendingQuery(),
+      // Transazioni Stripe create dal gestionale e collegate alla prenotazione (non ancora saldate)
+      // Escludiamo i pagamenti aggregati del portale (hanno tx_ids nei metadata): nascono già
+      // collegati alle voci Prima Nota e non vanno mostrati come voce separata.
+      supabase
+        .from("stripe_transactions")
+        .select("id, payment_intent_id, reason, amount, status, payment_link, created_at, capture_method")
+        .eq("booking_id", bookingId)
+        .not("payment_intent_id", "is", null)
+        .in("status", ["pending", "processing"])
+        .order("created_at", { ascending: true }),
+    ]);
 
-    const depositMethod = property?.deposit_method || "cash";
-    const due = (pending || []).filter(p => Number(p.amount) > 0 && !(p.reason === "Cauzione Danni" && depositMethod === "stripe"));
-    const total = due.reduce((sum, p) => sum + Number(p.amount), 0);
+    // Payments salvati da pay-pending: dal PaymentIntent leggiamo i metadata tx_ids e li escludiamo
+    // dalla lista Stripe "singola" (sono già le voci Prima Nota in cash_transactions).
+    const aggregatePiIds = new Set<string>();
+    try {
+      const { data: aggregateRows } = await supabase
+        .from("stripe_transactions")
+        .select("payment_intent_id")
+        .eq("booking_id", bookingId)
+        .in("status", ["pending", "processing"])
+        .not("payment_intent_id", "is", null);
+      for (const r of (aggregateRows || []) as any[]) {
+        if (!r.payment_intent_id) continue;
+        try {
+          const pi = await stripe.paymentIntents.retrieve(r.payment_intent_id);
+          if (pi.metadata?.tx_ids) aggregatePiIds.add(r.payment_intent_id);
+        } catch { /* ignora */ }
+      }
+    } catch { /* ignora */ }
 
-    return NextResponse.json({ payments: due, total });
+    // La cauzione (impegno / pre-autorizzazione) non è un pagamento: NON va nei "pagamenti da saldare"
+    // e non deve bloccare il check-in. Viene gestita separatamente nel portale (sezione Cauzione).
+    const isCautionStripe = (s: any) => s.reason === "Cauzione Danni";
+    const allCashRows = (pendingRes.data || []) as any[];
+    const stripeRows = ((stripeRes.data || []) as any[]).filter(
+      (s: any) => !(s.payment_intent_id && aggregatePiIds.has(s.payment_intent_id))
+    );
+    const due = allCashRows.filter(p => Number(p.amount) > 0 && p.reason !== "Cauzione Danni");
+
+    // Una transazione Stripe già presente come voce Prima Nota (stessa booking, metodo Stripe,
+    // importo e causale) non va mostrata due volte. Il matching per importo/causale copre anche il
+    // caso in cui la colonna stripe_payment_intent_id non sia ancora stata migrata.
+    // Match per importo+causale (vale anche per aggirato Stripe "singolo" e voci già collegate),
+    // indipendentemente dal metodo di pagamento salvato sulla voce Prima Nota.
+    const hasMatchingCashTx = (s: any) =>
+      allCashRows.some((p: any) =>
+        p.reason !== "Cauzione Danni" &&
+        Math.abs(Number(p.amount || 0) - Number(s.amount || 0)) < 0.01 &&
+        (!s.reason || p.reason === s.reason)
+      );
+    const linkedPiIds = new Set(allCashRows.map((p: any) => p.stripe_payment_intent_id).filter(Boolean));
+    const stripeUnmatched = stripeRows.filter(
+      (s: any) =>
+        s.payment_intent_id &&
+        Number(s.amount) > 0 &&
+        !linkedPiIds.has(s.payment_intent_id) &&
+        !hasMatchingCashTx(s)
+    );
+    const existingStripePayments = stripeUnmatched.filter((s: any) => !isCautionStripe(s));
+
+    const payments = [
+      ...due.map((p: any) => ({
+        ...p,
+        source: "cash_transaction" as const,
+        stripe_payment_link: p.payment_method === "Stripe" ? (p.stripe_payment_link || null) : null,
+        stripe_payment_intent_id: p.payment_method === "Stripe" ? (p.stripe_payment_intent_id || null) : null,
+      })),
+      ...existingStripePayments.map((s: any) => ({
+        id: s.id,
+        source: "stripe_transaction" as const,
+        reason: s.reason || "Pagamento",
+        amount: Number(s.amount),
+        payment_method: "Stripe",
+        capture_method: s.capture_method || null,
+        notes: null,
+        created_at: s.created_at,
+        stripe_payment_link: s.payment_link || null,
+        stripe_payment_intent_id: s.payment_intent_id,
+      })),
+    ].sort((a: any, b: any) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+
+    const total = payments.reduce((sum: number, p: any) => sum + Number(p.amount), 0);
+
+    // Cauzioni Stripe pendenti (impegno / pre-autorizzazione): info separata, non sono pagamenti.
+    // Dedup robusta: per PaymentIntent (se collegato) oppure per importo + causale.
+    const cautionFromCash = allCashRows.filter(
+      (p: any) => p.reason === "Cauzione Danni" && p.payment_method === "Stripe" && Number(p.amount) > 0
+    ).map((p: any) => {
+      const matchedStripe = stripeRows.find((s: any) =>
+        (p.stripe_payment_intent_id && s.payment_intent_id === p.stripe_payment_intent_id) ||
+        (Math.abs(Number(s.amount || 0) - Number(p.amount || 0)) < 0.01 && (!s.reason || s.reason === p.reason))
+      );
+      return {
+        id: p.id,
+        source: "cash_transaction" as const,
+        reason: p.reason,
+        amount: Number(p.amount),
+        payment_method: "Stripe",
+        capture_method: matchedStripe?.capture_method || "manual",
+        notes: p.notes || null,
+        created_at: p.created_at,
+        stripe_payment_link: p.stripe_payment_link || matchedStripe?.payment_link || null,
+        stripe_payment_intent_id: p.stripe_payment_intent_id || matchedStripe?.payment_intent_id || null,
+      };
+    });
+    const usedCautionPi = new Set(cautionFromCash.map((c: any) => c.stripe_payment_intent_id).filter(Boolean));
+    const cautions = stripeUnmatched
+      .filter((s: any) => isCautionStripe(s) && !usedCautionPi.has(s.payment_intent_id) && !hasMatchingCashTx(s))
+      .map((s: any) => ({
+        id: s.id,
+        source: "stripe_transaction" as const,
+        reason: s.reason || "Cauzione Danni",
+        amount: Number(s.amount),
+        payment_method: "Stripe",
+        capture_method: s.capture_method || "manual",
+        notes: null,
+        created_at: s.created_at,
+        stripe_payment_link: s.payment_link || null,
+        stripe_payment_intent_id: s.payment_intent_id,
+      }));
+
+    return NextResponse.json({ payments, total, cautions: [...cautionFromCash, ...cautions] });
   } catch (err: any) {
     console.error("[portal/pending-payments]", err);
     return NextResponse.json({ error: err.message }, { status: 500 });

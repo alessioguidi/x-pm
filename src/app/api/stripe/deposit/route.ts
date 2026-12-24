@@ -67,6 +67,9 @@ export async function POST(req: NextRequest) {
       if (booking_id) {
         await supabase.from("bookings").update({ deposit_status: "captured" }).eq("id", booking_id);
       }
+      // La cauzione incassata diventa un incasso reale: allinea transazione Stripe e voce Prima Nota
+      await supabase.from("stripe_transactions").update({ status: "succeeded", paid_at: new Date().toISOString() }).eq("payment_intent_id", payment_intent_id);
+      await supabase.from("cash_transactions").update({ status: "confirmed" }).eq("reason", "Cauzione Danni").eq("status", "scheduled").eq("stripe_payment_intent_id", payment_intent_id);
 
       return NextResponse.json({ status: pi.status });
     }
@@ -78,6 +81,9 @@ export async function POST(req: NextRequest) {
       if (booking_id) {
         await supabase.from("bookings").update({ deposit_status: "released" }).eq("id", booking_id);
       }
+      await supabase.from("stripe_transactions").update({ status: "cancelled" }).eq("payment_intent_id", payment_intent_id);
+      // Rilascio: cancella la voce Prima Nota della cauzione (nessun movimento di denaro)
+      await supabase.from("cash_transactions").delete().eq("reason", "Cauzione Danni").eq("status", "scheduled").eq("stripe_payment_intent_id", payment_intent_id);
 
       return NextResponse.json({ status: pi.status });
     }

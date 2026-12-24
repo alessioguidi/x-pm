@@ -21,6 +21,7 @@ function GuestPortalPage({ bookingId }: { bookingId: string }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [pendingPayments, setPendingPayments] = useState<any[]>([]);
+  const [cautionPayments, setCautionPayments] = useState<any[]>([]);
   const [registeredGuests, setRegisteredGuests] = useState(0);
   const [paying, setPaying] = useState(false);
   const [lang, setLang] = useState("it-IT");
@@ -43,11 +44,94 @@ function GuestPortalPage({ bookingId }: { bookingId: string }) {
         setBooking(data);
       }
 
-      const [pmtRes, guestsRes] = await Promise.all([
-        fetch(`/api/portal/pending-payments?booking_id=${bookingId}`).then(r => r.json()),
-        supabase.from("booking_guests").select("id", { count: "exact", head: true }).eq("booking_id", bookingId),
-      ]);
-      setPendingPayments((pmtRes.payments || []).filter((p: any) => Number(p.amount) > 0));
+      let pmtRes: any = { payments: [] };
+      try {
+        const r = await fetch(`/api/portal/pending-payments?booking_id=${bookingId}`, { cache: "no-store" });
+        pmtRes = await r.json();
+        if (!r.ok) console.error("[portal] pending-payments error", pmtRes);
+      } catch (e) {
+        console.error("[portal] pending-payments fetch failed", e);
+      }
+      const guestsRes = await supabase.from("booking_guests").select("id", { count: "exact", head: true }).eq("booking_id", bookingId);
+      // Rete di sicurezza: una transazione Stripe pending su Stripe può essere già saldata/autorizzata
+      // (webhook/redirect non ancora elaborati) → interroga Stripe e aggiorna lo stato.
+      let rawPayments: any[] = (pmtRes.payments || []).filter((p: any) => Number(p.amount) > 0);
+      const stripeToCheck = rawPayments.filter(p => p.payment_method === "Stripe" && p.stripe_payment_intent_id);
+      if (stripeToCheck.length > 0) {
+        const checked = await Promise.all(stripeToCheck.map(async (p: any) => {
+          try {
+            const r = await fetch("/api/stripe/transactions/confirm", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ payment_intent_id: p.stripe_payment_intent_id }),
+            });
+            const d = await r.json();
+            if (d?.status === "succeeded") return null; // pagato: non più in sospeso
+            if (d?.status === "authorized") return { ...p, authorized: true }; // cauzione trattenuta (impegno)
+          } catch { /* ignora, resta in sospeso */ }
+          return p;
+        }));
+        const checkedMap = new Map(checked.filter(Boolean).map((p: any) => [p.id, p]));
+        rawPayments = rawPayments
+          .filter(p => p.payment_method !== "Stripe" || !p.stripe_payment_intent_id || checkedMap.has(p.id))
+          .map(p => {
+            const c: any = checkedMap.get(p.id);
+            return c?.authorized ? { ...p, authorized: true } : p;
+          });
+      }
+      // Dedup difensiva (es. pagamento aggregato + voce Prima Nota o doppia transazione Stripe):
+      // stessa causale + importo viene mostrata una sola volta; a parità si tiene la voce Stripe
+      // con link diretto se presente.
+      const dedupByKey = (arr: any[]) => {
+        const map = new Map<string, any>();
+        for (const p of arr) {
+          const key = `${(p.reason || "").trim().toLowerCase()}|${Number(p.amount || 0).toFixed(2)}`;
+          const prev = map.get(key);
+          if (!prev) { map.set(key, p); continue; }
+          const prevStripe = prev.payment_method === "Stripe" && prev.stripe_payment_intent_id;
+          const curStripe = p.payment_method === "Stripe" && p.stripe_payment_intent_id;
+          if (!prevStripe && curStripe) map.set(key, p);
+        }
+        return Array.from(map.values());
+      };
+      const items: any[] = dedupByKey(rawPayments);
+      // Le voci Stripe collegate a un proprio PaymentIntent si pagano con il loro link;
+      // le altre confluiscono nel pagamento aggregato ("Paga")
+      const enriched = items.map((p: any) =>
+        p.payment_method === "Stripe" && p.stripe_payment_intent_id
+          ? { ...p, payUrl: p.stripe_payment_link || `${window.location.origin}/stripe-pay/${p.stripe_payment_intent_id}` }
+          : p
+      );
+      setPendingPayments(enriched);
+
+      // Cauzioni (impegno / pre-autorizzazione): info separata, non sono pagamenti
+      let rawCautions: any[] = (pmtRes.cautions || []).filter((p: any) => Number(p.amount) > 0);
+      const cautionToCheck = rawCautions.filter(p => p.payment_method === "Stripe" && p.stripe_payment_intent_id);
+      if (cautionToCheck.length > 0) {
+        const checked = await Promise.all(cautionToCheck.map(async (p: any) => {
+          try {
+            const r = await fetch("/api/stripe/transactions/confirm", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ payment_intent_id: p.stripe_payment_intent_id }),
+            });
+            const d = await r.json();
+            if (d?.status === "succeeded") return null; // già incassata: niente impegno aperto
+            if (d?.status === "authorized") return { ...p, authorized: true };
+          } catch { /* resta da autorizzare */ }
+          return p;
+        }));
+        const checkedMap = new Map(checked.filter(Boolean).map((p: any) => [p.id, p]));
+        rawCautions = rawCautions
+          .filter(p => p.payment_method !== "Stripe" || !p.stripe_payment_intent_id || checkedMap.has(p.id))
+          .map(p => checkedMap.get(p.id) || p);
+      }
+      rawCautions = dedupByKey(rawCautions);
+      setCautionPayments(rawCautions.map((p: any) =>
+        p.payment_method === "Stripe" && p.stripe_payment_intent_id
+          ? { ...p, payUrl: p.stripe_payment_link || `${window.location.origin}/stripe-pay/${p.stripe_payment_intent_id}` }
+          : p
+      ));
       setRegisteredGuests(guestsRes.count || 0);
 
       setLoading(false);
@@ -56,7 +140,16 @@ function GuestPortalPage({ bookingId }: { bookingId: string }) {
 
     const onFocus = () => fetchData();
     window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
+    // Al ritorno dalla pagina Stripe / dalla scheda credenziali, ricarica i pagamenti in sospeso
+    const onVisible = () => { if (document.visibilityState === "visible") fetchData(); };
+    document.addEventListener("visibilitychange", onVisible);
+    const onPageShow = () => fetchData();
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("pageshow", onPageShow);
+    };
   }, [bookingId]);
 
   if (loading) {
@@ -92,14 +185,60 @@ function GuestPortalPage({ bookingId }: { bookingId: string }) {
 
   const totalGuests = (booking.adults_count || 0) + (booking.children_count || 0) || booking.guests_count || 1;
   const depositMethod = prop?.deposit_method || "cash";
-  const duePayments = pendingPayments.filter(p => !(p.reason === "Cauzione Danni" && depositMethod === "stripe"));
+  // La cauzione NON è un pagamento: è un impegno (pre-autorizzazione) sulla carta.
+  // `pendingPayments` contiene solo pagamenti reali; `cautionPayments` contiene le cauzioni/impegni.
+  const isCaution = (p: any) => p.reason === "Cauzione Danni" || p.capture_method === "manual";
+  const duePayments: any[] = pendingPayments.filter(p => !isCaution(p));
   const pendingTotal = duePayments.reduce((sum, p) => sum + Number(p.amount), 0);
+  // Voci Stripe con un proprio link di pagamento (create dal gestionale) si pagano singolarmente;
+  // tutte le altre confluiscono nel pulsante "Paga" aggregato.
+  const isIndividualStripe = (p: any) => p.payment_method === "Stripe" && !!p.payUrl;
+  const individualStripeTotal = duePayments.filter(isIndividualStripe).reduce((sum, p) => sum + Number(p.amount), 0);
+  const aggregatePayments = duePayments.filter(p => !isIndividualStripe(p));
+  const aggregateTotal = aggregatePayments.reduce((sum, p) => sum + Number(p.amount), 0);
   const checkInCompleted = registeredGuests >= totalGuests;
+
+  // Cauzione richiesta e ancora da autorizzare (impegno non attivo)
+  const depositSecurity = Number(booking.security_deposit || 0);
+  const hasDepositDue = depositSecurity > 0;
+  const depositStatus = booking.deposit_status || "pending";
+  const depositAuthorized = !hasDepositDue || depositStatus === "authorized" || depositStatus === "captured" || depositStatus === "released";
+  // Dettagli casa (arrivo, manuale, guide, numeri utili) visibili solo a tutto saldato + cauzione autorizzata
+  const canSeeHouseInfo = pendingTotal <= 0 && depositAuthorized;
 
   const showCheckIn = booking.status !== 'cancelled';
   const showCheckOut = booking.status !== 'cancelled' && booking.checkout_submitted_at === null;
-  const checkInEnabled = showCheckIn && pendingTotal <= 0 && booking.checkout_submitted_at === null;
+  // Check-in bloccato finché ci sono PAGAMENTI in sospeso e la cauzione (se richiesta) non è autorizzata
+  const checkInEnabled = showCheckIn && pendingTotal <= 0 && depositAuthorized && booking.checkout_submitted_at === null;
   const checkOutEnabled = showCheckOut && pendingTotal <= 0 && checkInCompleted;
+
+  const handlePayStripeItem = async (p: any) => {
+    if (!p.stripe_payment_intent_id) {
+      router.push(p.payUrl);
+      return;
+    }
+    setPaying(true);
+    try {
+      const res = await fetch("/api/stripe/pay-single", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ payment_intent_id: p.stripe_payment_intent_id }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        // Pagamento già saldato o non più disponibile: ricarica lo stato dal server
+        if (data.state === "succeeded" || data.state === "cancelled") {
+          window.location.reload();
+          return;
+        }
+        throw new Error(data.error || "Pagamento non disponibile");
+      }
+      router.push(data.payment_link || p.payUrl);
+    } catch (err: any) {
+      setPaying(false);
+      alert(err.message || "Errore durante la creazione del pagamento");
+    }
+  };
 
   const handlePay = async () => {
     setPaying(true);
@@ -194,6 +333,61 @@ function GuestPortalPage({ bookingId }: { bookingId: string }) {
               </div>
             </div>
 
+            {/* CAUZIONE (impegno, non pagamento) */}
+            {(cautionPayments.length > 0 || (hasDepositDue && !depositAuthorized)) && (
+              <div className="bg-white shadow-sm border-2 border-purple-200 rounded-2xl p-6">
+                <div className="flex items-center gap-3 border-b pb-4 mb-4">
+                  <ShieldCheck className="w-6 h-6 text-purple-600" />
+                  <h2 className="text-lg font-bold text-gray-900">Cauzione</h2>
+                </div>
+                <div className="space-y-2 mb-2">
+                  {cautionPayments.length > 0 ? cautionPayments.map(p => (
+                    <div key={p.id} className="flex items-center justify-between gap-3 text-sm p-3 bg-purple-50 rounded-xl">
+                      <div className="min-w-0">
+                        <span className="font-medium text-gray-700 block">{p.reason || "Cauzione"}</span>
+                        <span className="text-xs text-purple-600 block">
+                          {p.authorized
+                            ? "Impegno attivo sulla carta — nessun addebito"
+                            : "Pre-autorizzazione da confermare — nessun addebito"}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-3 shrink-0">
+                        <span className="font-bold text-gray-900">{Number(p.amount).toLocaleString("it-IT", { style: "currency", currency: "EUR" })}</span>
+                        {!p.authorized && p.payment_method === "Stripe" && !!p.payUrl && (
+                          <button
+                            onClick={() => handlePayStripeItem(p)}
+                            disabled={paying}
+                            className="bg-purple-500 hover:bg-purple-600 text-white text-xs font-bold px-3 py-2 rounded-xl transition flex items-center gap-1 disabled:opacity-50"
+                          >
+                            {paying ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
+                            Autorizza
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )) : (
+                    <div className="flex items-center justify-between gap-3 text-sm p-3 bg-purple-50 rounded-xl">
+                      <div className="min-w-0">
+                        <span className="font-medium text-gray-700 block">Cauzione Danni</span>
+                        <span className="text-xs text-purple-600 block">
+                          {depositAuthorized ? "Impegno attivo sulla carta — nessun addebito" : "Pre-autorizzazione da confermare — nessun addebito"}
+                        </span>
+                      </div>
+                      <span className="font-bold text-gray-900">{depositSecurity.toLocaleString("it-IT", { style: "currency", currency: "EUR" })}</span>
+                    </div>
+                  )}
+                </div>
+                {!depositAuthorized && (
+                  <p className="text-xs text-amber-600 text-center mb-2 font-medium">
+                    Autorizza la cauzione per sbloccare le informazioni di arrivo e la casa.
+                  </p>
+                )}
+                <p className="text-xs text-gray-400 text-center">
+                  La cauzione non è un pagamento: è un impegno sulla carta, rilasciato al termine del soggiorno salvo eventuali danni.
+                </p>
+              </div>
+            )}
+
             {/* PAGAMENTI IN SOSPESO */}
             {pendingTotal > 0 && (
               <div className="bg-white shadow-sm border-2 border-amber-200 rounded-2xl p-6">
@@ -203,9 +397,24 @@ function GuestPortalPage({ bookingId }: { bookingId: string }) {
                 </div>
                 <div className="space-y-2 mb-5">
                   {duePayments.map(p => (
-                    <div key={p.id} className="flex items-center justify-between text-sm p-3 bg-amber-50 rounded-xl">
-                      <span className="font-medium text-gray-700">{p.reason || "Pagamento"}</span>
-                      <span className="font-bold text-gray-900">{Number(p.amount).toLocaleString("it-IT", { style: "currency", currency: "EUR" })}</span>
+                    <div key={p.id} className="flex items-center justify-between gap-3 text-sm p-3 bg-amber-50 rounded-xl">
+                      <div className="min-w-0">
+                        <span className="font-medium text-gray-700 block">{p.reason || "Pagamento"}</span>
+                        {p.notes && <span className="text-xs text-gray-500 block">{p.notes}</span>}
+                      </div>
+                      <div className="flex items-center gap-3 shrink-0">
+                        <span className="font-bold text-gray-900">{Number(p.amount).toLocaleString("it-IT", { style: "currency", currency: "EUR" })}</span>
+                        {isIndividualStripe(p) && (
+                          <button
+                            onClick={() => handlePayStripeItem(p)}
+                            disabled={paying}
+                            className="bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold px-3 py-2 rounded-xl transition flex items-center gap-1 disabled:opacity-50"
+                          >
+                            {paying ? <Loader2 className="w-4 h-4 animate-spin" /> : <CreditCard className="w-4 h-4" />}
+                            Paga
+                          </button>
+                        )}
+                      </div>
                     </div>
                   ))}
                   <div className="flex items-center justify-between text-sm p-3 bg-gray-50 rounded-xl border border-gray-100">
@@ -213,17 +422,26 @@ function GuestPortalPage({ bookingId }: { bookingId: string }) {
                     <span className="font-black text-lg text-gray-900">{pendingTotal.toLocaleString("it-IT", { style: "currency", currency: "EUR" })}</span>
                   </div>
                 </div>
-                <button
-                  onClick={handlePay}
-                  disabled={paying}
-                  className="w-full bg-amber-500 hover:bg-amber-600 text-white font-bold py-4 rounded-2xl transition shadow-lg flex items-center justify-center disabled:opacity-50"
-                >
-                  {paying ? <Loader2 className="w-6 h-6 animate-spin mr-2" /> : <CreditCard className="w-6 h-6 mr-2" />}
-                  {paying ? "Creazione pagamento..." : "Paga"}
-                </button>
-                <p className="text-xs text-gray-400 text-center mt-3">
-                  Paga online ora o salda le spese all'arrivo.
-                </p>
+                {aggregateTotal > 0 && (
+                  <>
+                    <button
+                      onClick={handlePay}
+                      disabled={paying}
+                      className="w-full bg-amber-500 hover:bg-amber-600 text-white font-bold py-4 rounded-2xl transition shadow-lg flex items-center justify-center disabled:opacity-50"
+                    >
+                      {paying ? <Loader2 className="w-6 h-6 animate-spin mr-2" /> : <CreditCard className="w-6 h-6 mr-2" />}
+                      {paying ? "Creazione pagamento..." : `Paga ${aggregateTotal.toLocaleString("it-IT", { style: "currency", currency: "EUR" })}`}
+                    </button>
+                    <p className="text-xs text-gray-400 text-center mt-3">
+                      Paga online ora o salda le spese all'arrivo.
+                    </p>
+                  </>
+                )}
+                {aggregateTotal <= 0 && individualStripeTotal > 0 && (
+                  <p className="text-xs text-gray-400 text-center">
+                    Paga online con carta le spese indicate qui sopra.
+                  </p>
+                )}
               </div>
             )}
 
@@ -247,6 +465,24 @@ function GuestPortalPage({ bookingId }: { bookingId: string }) {
               </a>
             </div>
 
+            {/* DETTAGLI CASA — visibili solo a pagamenti saldati e cauzione autorizzata */}
+            {!canSeeHouseInfo ? (
+              <div className="bg-white shadow-sm border border-gray-200 rounded-2xl p-6 text-center">
+                <Lock className="w-8 h-8 text-gray-300 mx-auto mb-3" />
+                <h2 className="text-lg font-bold text-gray-900 mb-1">Informazioni sulla casa</h2>
+                <p className="text-sm text-gray-500">
+                  {pendingTotal > 0
+                    ? "Le informazioni su arrivo, casa e guida saranno disponibili dopo aver saldato i pagamenti in sospeso."
+                    : "Le informazioni su arrivo, casa e guida saranno disponibili dopo aver autorizzato la cauzione."}
+                </p>
+                {duePayments.some(p => p.payment_method !== "Stripe") && (
+                  <p className="text-xs text-amber-600 mt-2">
+                    Pagamento in contanti o bonifico: il bottone "Conferma Incasso" va premuto dal gestore dopo aver ricevuto il pagamento.
+                  </p>
+                )}
+              </div>
+            ) : (
+            <>
             {/* ARRIVO */}
             <div className="bg-white shadow-sm border border-gray-200 rounded-2xl p-6 space-y-5">
               <div className="flex items-center gap-3 border-b pb-4">
@@ -394,6 +630,8 @@ function GuestPortalPage({ bookingId }: { bookingId: string }) {
                   ))}
                 </div>
               </div>
+            )}
+            </>
             )}
 
             {/* FOOTER */}

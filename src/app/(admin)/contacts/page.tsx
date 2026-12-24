@@ -59,7 +59,23 @@ export default function ContactsPage() {
       const { error } = await supabase.from('contacts').update(updates).eq('id', editingContact.id);
       if (error) toast.error("Errore salvataggio");
       else {
-        toast.success("Contatto aggiornato");
+        // Allinea i dati ospite su tutte le prenotazioni collegate a questo contatto
+        const fullName = `${updates.first_name || ''} ${updates.last_name || ''}`.trim();
+        const { data: linkedBookings } = await supabase
+          .from('bookings')
+          .select('id')
+          .eq('contact_id', editingContact.id);
+        let syncError: any = null;
+        for (const b of linkedBookings || []) {
+          const r = await supabase.from('bookings').update({
+            guest_name: fullName,
+            guest_email: updates.email,
+            guest_phone: updates.phone,
+          }).eq('id', b.id);
+          if (r.error) syncError = r.error;
+        }
+        if (syncError) toast.error("Contatto aggiornato, ma errore nel sync prenotazioni");
+        else toast.success("Contatto e prenotazioni aggiornati");
         setIsEditModalOpen(false);
         fetchContacts();
       }

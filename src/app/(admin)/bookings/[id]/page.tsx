@@ -581,26 +581,34 @@ export default function BookingDetailPage({ params }: { params: Promise<{ id: st
                         <div className="flex gap-2 pt-2 border-t border-gray-100 mt-2">
                            <button onClick={() => setIsEditingGuest(false)} className="flex-1 bg-white border border-gray-300 text-gray-600 font-bold py-2.5 rounded-lg text-sm">Annulla</button>
                            <button onClick={async () => {
+                               const fullName = `${guestForm.first_name || ''} ${guestForm.last_name || ''}`.trim() || booking.guest_name;
+                               const updates: any[] = [];
                                if (booking.contact_id) {
-                                  const { error } = await supabase.from('contacts').update({
+                                  updates.push(supabase.from('contacts').update({
                                      first_name: guestForm.first_name || null,
                                      last_name: guestForm.last_name || null,
                                      email: guestForm.email || null,
                                      phone: guestForm.phone || null
-                                  }).eq('id', booking.contact_id);
-                                  if (error) toast.error("Errore salvataggio!");
-                                  else { toast.success("Contatti aggiornati nel CRM!"); setIsEditingGuest(false); fetchData(); }
-                               } else {
-                                  toast.error("Nessun contatto CRM collegato a questa prenotazione.");
+                                  }).eq('id', booking.contact_id));
                                }
+                               // Allinea sempre i dati ospite anche sulla prenotazione (titolo, portale, email, cauzione Stripe)
+                               updates.push(supabase.from('bookings').update({
+                                  guest_name: fullName,
+                                  guest_email: guestForm.email || null,
+                                  guest_phone: guestForm.phone || null,
+                               }).eq('id', id));
+                               const results = await Promise.all(updates);
+                               const error = results.find(r => r.error)?.error;
+                               if (error) toast.error("Errore salvataggio!");
+                               else { toast.success("Contatti prenotazione aggiornati!"); setIsEditingGuest(false); fetchData(); }
                             }} className="flex-1 bg-blue-600 text-white font-bold py-2.5 rounded-lg text-sm">Salva</button>
                         </div>
                      </div>
                   ) : (
                      <div className="space-y-2 text-sm text-gray-600">
-                        <p><b>Nome:</b> {booking.contacts ? `${booking.contacts.first_name} ${booking.contacts.last_name || ''}`.trim() : 'Ospite Sconosciuto'}</p>
-                        <p><b>Email:</b> {booking.contacts?.email || 'Non fornita'}</p>
-                        <p><b>Tel:</b> {booking.contacts?.phone || 'Non fornito'}</p>
+                        <p><b>Nome:</b> {booking.contacts ? `${booking.contacts.first_name} ${booking.contacts.last_name || ''}`.trim() : (booking.guest_name || 'Ospite Sconosciuto')}</p>
+                        <p><b>Email:</b> {booking.contacts?.email || booking.guest_email || 'Non fornita'}</p>
+                        <p><b>Tel:</b> {booking.contacts?.phone || booking.guest_phone || 'Non fornito'}</p>
                         <p className="pt-2 border-t border-gray-50 text-xs"><b>Adulti:</b> {booking.adults_count || 1} | <b>Bambini:</b> {booking.children_count || 0} | <b>Animali:</b> {booking.pets_count || 0}</p>
                      </div>
                   )}
