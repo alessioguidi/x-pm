@@ -33,6 +33,12 @@ export default function PropertyRulesEditor({ property }: { property: any }) {
   const [houseManual, setHouseManual] = useState(property.house_manual || "");
   const [minAdvanceDays, setMinAdvanceDays] = useState(property.min_advance_days ?? 2);
 
+  // Checklist check-out: gestita in stato locale, salvata solo al click su "Salva Regole"
+  // (scrivere su DB + router.refresh() a ogni tasto ri-renderizzava l'editor e bloccava la tastiera)
+  const [checkoutChecklist, setCheckoutChecklist] = useState<string[]>(
+    Array.isArray(property.checkout_checklist) ? [...property.checkout_checklist] : []
+  );
+
   const handleSave = async () => {
     setLoading(true);
     const { error } = await supabase
@@ -45,7 +51,8 @@ export default function PropertyRulesEditor({ property }: { property: any }) {
          check_in_instructions: checkInInstructions,
          key_locker_code: keyLockerCode,
          house_manual: houseManual,
-         min_advance_days: minAdvanceDays
+         min_advance_days: minAdvanceDays,
+         checkout_checklist: checkoutChecklist,
       })
       .eq("id", property.id);
 
@@ -194,28 +201,23 @@ export default function PropertyRulesEditor({ property }: { property: any }) {
           <div>
             <label className="block text-sm font-medium text-gray-900 mb-1">Checklist Check-out</label>
             <p className="text-xs text-gray-500 mb-2">Voci da far verificare all'ospite prima di lasciare la struttura.</p>
-            {(property.checkout_checklist || []).map((item: string, i: number) => (
+            {checkoutChecklist.map((item: string, i: number) => (
               <div key={i} className="flex items-center gap-2 mb-2">
                 <input
                   type="text"
                   value={item}
-                  onChange={async (e) => {
-                    const list = [...(property.checkout_checklist || [])];
-                    list[i] = e.target.value;
-                    await supabase.from("properties").update({ checkout_checklist: list }).eq("id", property.id);
-                    router.refresh();
+                  onChange={(e) => {
+                    setCheckoutChecklist(prev => prev.map((v, idx) => idx === i ? e.target.value : v));
                   }}
                   className="flex-1 border rounded p-2 text-sm text-gray-900 focus:ring-blue-500 outline-none"
                 />
                 <button
                   type="button"
-                  onClick={async () => {
-                    const list = (property.checkout_checklist || []).filter((_: any, idx: number) => idx !== i);
-                    await supabase.from("properties").update({ checkout_checklist: list }).eq("id", property.id);
-                    router.refresh();
-                    toast.success("Voce rimossa");
+                  onClick={() => {
+                    setCheckoutChecklist(prev => prev.filter((_, idx) => idx !== i));
                   }}
                   className="text-red-500 hover:text-red-700 p-1"
+                  title="Rimuovi voce"
                 >
                   X
                 </button>
@@ -223,11 +225,7 @@ export default function PropertyRulesEditor({ property }: { property: any }) {
             ))}
             <button
               type="button"
-              onClick={async () => {
-                const list = [...(property.checkout_checklist || []), ""];
-                await supabase.from("properties").update({ checkout_checklist: list }).eq("id", property.id);
-                router.refresh();
-              }}
+              onClick={() => setCheckoutChecklist(prev => [...prev, ""])}
               className="text-sm text-blue-600 hover:text-blue-800 font-medium"
             >
               + Aggiungi voce

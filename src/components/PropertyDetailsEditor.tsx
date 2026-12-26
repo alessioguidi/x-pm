@@ -1,8 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { supabase } from "@/utils/supabase/client";
-import { Building2, MapPin, Bed, Save, Edit3, X, ShieldCheck, Upload } from "lucide-react";
+import { Building2, MapPin, Bed, Save, Edit3, X, ShieldCheck, Upload, Images } from "lucide-react";
 import { useRouter } from "next/navigation";
 import dynamic from "next/dynamic";
 import toast from "react-hot-toast";
@@ -46,6 +46,26 @@ export default function PropertyDetailsEditor({ property }: { property: any }) {
 
   const [emailInput, setEmailInput] = useState("");
   const [uploadingLogo, setUploadingLogo] = useState(false);
+
+  // Foto dell'annuncio per scegliere il logo senza ricaricare un file
+  const [propertyPhotos, setPropertyPhotos] = useState<any[]>([]);
+  const [showPhotoPicker, setShowPhotoPicker] = useState(false);
+
+  useEffect(() => {
+    if (!isEditing) return;
+    let cancelled = false;
+    supabase
+      .from("property_photos")
+      .select("id, image_url, display_order")
+      .eq("property_id", property.id)
+      .order("display_order", { ascending: true })
+      .then(({ data }) => {
+        if (!cancelled && Array.isArray(data)) {
+          setPropertyPhotos(data.filter((p: any) => p.image_url));
+        }
+      });
+    return () => { cancelled = true; };
+  }, [isEditing, property.id]);
 
   const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     try {
@@ -196,17 +216,63 @@ export default function PropertyDetailsEditor({ property }: { property: any }) {
               </div>
             )}
             <div className="flex flex-col gap-2">
-              <label className={`inline-flex items-center justify-center px-4 py-2 rounded bg-gray-100 hover:bg-gray-200 text-gray-700 text-sm font-medium border border-gray-300 cursor-pointer transition ${uploadingLogo ? 'opacity-50 pointer-events-none' : ''}`}>
-                <Upload className="w-4 h-4 mr-2" /> {uploadingLogo ? "Caricamento..." : formData.logo_url ? "Cambia Logo" : "Carica Logo"}
-                <input type="file" accept="image/*" className="hidden" onChange={handleLogoUpload} />
-              </label>
-              {formData.logo_url && (
-                <button type="button" onClick={() => setFormData({ ...formData, logo_url: "" })} className="inline-flex items-center px-4 py-2 rounded bg-red-50 hover:bg-red-100 text-red-600 text-sm font-medium border border-red-200 transition">
+              <div className="flex items-center gap-2">
+                <label className={`inline-flex items-center justify-center px-4 py-2 rounded bg-gray-100 hover:bg-gray-200 text-gray-700 text-sm font-medium border border-gray-300 cursor-pointer transition ${uploadingLogo ? 'opacity-50 pointer-events-none' : ''}`}>
+                  <Upload className="w-4 h-4 mr-2" /> {uploadingLogo ? "Caricamento..." : formData.logo_url ? "Cambia Logo" : "Carica Logo"}
+                  <input type="file" accept="image/*" className="hidden" onChange={handleLogoUpload} />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setShowPhotoPicker(v => !v)}
+                  disabled={propertyPhotos.length === 0}
+                  title={propertyPhotos.length === 0 ? "Nessuna foto nell'annuncio" : "Scegli una foto esistente dell'annuncio"}
+                  className={`inline-flex items-center justify-center px-4 py-2 rounded bg-blue-50 hover:bg-blue-100 text-blue-700 text-sm font-medium border border-blue-200 transition disabled:opacity-40 disabled:cursor-not-allowed ${showPhotoPicker ? 'ring-2 ring-blue-300' : ''}`}
+                >
+                  <Images className="w-4 h-4 mr-2" /> Scegli dalle foto
+                </button>
+              </div>
+              {formData.logo_url && !showPhotoPicker && (
+                <button type="button" onClick={() => setFormData({ ...formData, logo_url: "" })} className="inline-flex items-center justify-center px-4 py-2 rounded bg-red-50 hover:bg-red-100 text-red-600 text-sm font-medium border border-red-200 transition">
                   <X className="w-4 h-4 mr-2" /> Rimuovi
                 </button>
               )}
             </div>
           </div>
+
+          {showPhotoPicker && (
+            <div className="mt-3 border border-blue-200 rounded-lg p-3 bg-blue-50/40">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-xs font-bold text-blue-900">Foto dell'annuncio ({propertyPhotos.length})</span>
+                <button type="button" onClick={() => setShowPhotoPicker(false)} className="text-xs text-gray-500 hover:text-gray-800">Chiudi</button>
+              </div>
+              {propertyPhotos.length === 0 ? (
+                <p className="text-xs text-gray-500">Nessuna foto caricata nell'annuncio.</p>
+              ) : (
+                <div className="grid grid-cols-4 sm:grid-cols-6 gap-2 max-h-56 overflow-y-auto pr-1">
+                  {propertyPhotos.map(photo => {
+                    const selected = formData.logo_url === photo.image_url;
+                    return (
+                      <button
+                        key={photo.id}
+                        type="button"
+                        onClick={() => {
+                          setFormData({ ...formData, logo_url: photo.image_url });
+                          setShowPhotoPicker(false);
+                          toast.success("Foto selezionata come logo! Ricordati di salvare.");
+                        }}
+                        className={`relative aspect-square rounded-lg overflow-hidden border-2 transition ${selected ? 'border-blue-600 ring-2 ring-blue-300' : 'border-gray-200 hover:border-blue-400'}`}
+                      >
+                        <img src={photo.image_url} alt="Foto annuncio" className="w-full h-full object-cover" />
+                        {selected && (
+                          <span className="absolute inset-0 flex items-center justify-center bg-blue-600/30 text-white text-[10px] font-bold">SELEZIONATA</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
         </div>
         
         <div className="flex items-center bg-gray-50 p-2 rounded border">

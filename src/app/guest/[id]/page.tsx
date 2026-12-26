@@ -198,18 +198,29 @@ function GuestPortalPage({ bookingId }: { bookingId: string }) {
   const aggregateTotal = aggregatePayments.reduce((sum, p) => sum + Number(p.amount), 0);
   const checkInCompleted = registeredGuests >= totalGuests;
 
-  // Cauzione richiesta e ancora da autorizzare (impegno non attivo)
+  // Cauzione richiesta e ancora da autorizzare (impegno non attivo).
+  // Se la cauzione è già state chiusa (captured/released/cancelled) o nessuno è dovuto per cassa,
+  // non va più richiesta: il cliente deve poter vedere i dati della casa.
   const depositSecurity = Number(booking.security_deposit || 0);
   const hasDepositDue = depositSecurity > 0;
   const depositStatus = booking.deposit_status || "pending";
-  const depositAuthorized = !hasDepositDue || depositStatus === "authorized" || depositStatus === "captured" || depositStatus === "released";
+  // C'è ancora un impegno Stripe da autorizzare?
+  const pendingCaution = cautionPayments.some(p => !p.authorized);
+  const depositClosed = depositStatus === "authorized" || depositStatus === "captured" || depositStatus === "released" || depositStatus === "cancelled";
+  const depositAuthorized = !hasDepositDue || depositClosed;
+  // Se non c'è nessun pagamento dovuto e nessuna cauzione effettivamente in attesa/pronta da autorizzare
+  // (es. cauzione rimossa/annullata), il cliente deve comunque vedere i dati della casa.
+  const nothingDue = pendingTotal <= 0 && !pendingCaution && cautionPayments.length === 0;
   // Dettagli casa (arrivo, manuale, guide, numeri utili) visibili solo a tutto saldato + cauzione autorizzata
-  const canSeeHouseInfo = pendingTotal <= 0 && depositAuthorized;
+  // oppure se non è più dovuto nulla (cauzione annullata/rimossa)
+  const canSeeHouseInfo = (pendingTotal <= 0 && depositAuthorized) || nothingDue;
 
   const showCheckIn = booking.status !== 'cancelled';
   const showCheckOut = booking.status !== 'cancelled' && booking.checkout_submitted_at === null;
-  // Check-in bloccato finché ci sono PAGAMENTI in sospeso e la cauzione (se richiesta) non è autorizzata
-  const checkInEnabled = showCheckIn && pendingTotal <= 0 && depositAuthorized && booking.checkout_submitted_at === null;
+  // Check-in bloccato finché ci sono PAGAMENTI in sospeso e la cauzione (se richiesta) non è autorizzata.
+  // Se non è dovuto più nulla (cauzione annullata/rimossa), il check-in torna attivo.
+  const checkInEnabled = showCheckIn && (nothingDue || depositAuthorized) && pendingTotal <= 0 && booking.checkout_submitted_at === null;
+
   const checkOutEnabled = showCheckOut && pendingTotal <= 0 && checkInCompleted;
 
   const handlePayStripeItem = async (p: any) => {
@@ -334,7 +345,7 @@ function GuestPortalPage({ bookingId }: { bookingId: string }) {
             </div>
 
             {/* CAUZIONE (impegno, non pagamento) */}
-            {(cautionPayments.length > 0 || (hasDepositDue && !depositAuthorized)) && (
+            {(cautionPayments.length > 0 || (hasDepositDue && !depositAuthorized && !nothingDue)) && (
               <div className="bg-white shadow-sm border-2 border-purple-200 rounded-2xl p-6">
                 <div className="flex items-center gap-3 border-b pb-4 mb-4">
                   <ShieldCheck className="w-6 h-6 text-purple-600" />
