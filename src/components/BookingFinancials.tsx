@@ -252,27 +252,30 @@ export default function BookingFinancials({ booking: initialBooking, onBookingUp
   const handleConfirmPayment = async (id: string) => {
     const target = payments.find(p => p.id === id);
     if (target?.reason === 'Cauzione Danni') {
-      // Cauzione = impegno: confermare l'incasso significa addebitarla davvero (es. per danni).
-      if (!window.confirm("Stai per ADDEBITARE realmente la cauzione alla carta dell'ospite (es. per danni). Normalmente la cauzione viene solo autorizzata e rilasciata a fine soggiorno. Confermi l'addebito?")) return;
+      // Cauzione CONTANTE (o non-Stripe): è un incasso all'arrivo come gli altri → conferma semplice.
+      // Solo la cauzione Stripe pre-autorizzata (impegno sulla carta) richiede di ADDEBITARE la carta (capture).
+      const isStripeDeposit = target.payment_method === 'Stripe' && !!(target.stripe_payment_intent_id || booking.stripe_payment_intent_id);
 
-      if (target.payment_method === 'Stripe' && target.stripe_payment_intent_id) {
+      if (isStripeDeposit) {
+        const depositPi = target.stripe_payment_intent_id || booking.stripe_payment_intent_id;
+        if (!window.confirm("Stai per ADDEBITARE realmente la cauzione alla carta dell'ospite (es. per danni). Normalmente la cauzione viene solo autorizzata e rilasciata a fine soggiorno. Confermi l'addebito?")) return;
         toast.loading("Addebito cauzione in corso...", { id: 'confirmPay' });
         const { data } = await supabase.auth.getSession();
         const res = await fetch("/api/stripe/deposit", {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${data.session?.access_token}` },
-          body: JSON.stringify({ action: "capture", payment_intent_id: target.stripe_payment_intent_id, booking_id: booking.id }),
+          body: JSON.stringify({ action: "capture", payment_intent_id: depositPi, booking_id: booking.id }),
         });
         if (res.ok) { toast.success("Cauzione addebitata!", { id: 'confirmPay' }); fetchPayments(); onBookingUpdate?.(); }
         else toast.error("Errore addebito cauzione", { id: 'confirmPay' });
         return;
       }
 
-      // Cauzione in contante/altro: marca come incassata
+      // Cauzione contante / altro: semplice conferma di incasso
       toast.loading("Conferma in corso...", { id: 'confirmPay' });
       const { error } = await supabase.from('cash_transactions').update({ status: 'confirmed' }).eq('id', id);
       if (error) toast.error("Errore conferma", { id: 'confirmPay' });
-      else { toast.success("Cauzione incassata!", { id: 'confirmPay' }); fetchPayments(); }
+      else { toast.success("Cauzione incassata!", { id: 'confirmPay' }); fetchPayments(); onBookingUpdate?.(); }
       return;
     }
 
@@ -681,7 +684,17 @@ export default function BookingFinancials({ booking: initialBooking, onBookingUp
                     <div>
                       {(() => {
                         const isDeposit = p.reason === 'Cauzione Danni';
-                        const label = isCancelled ? '🔄 Stornato' : (isDeposit && isPending) ? '🔒 Cauzione trattenuta (impegno, non addebito)' : isPending ? '⏳ Da Incassare' : '✅';
+                        // Distinguiamo la cauzione Stripe (può essere una pre-autorizzazione attiva)
+                        // dalla cauzione contante (semplicemente da incassare all'arrivo).
+                        const depositViaStripe = isDeposit && p.payment_method === 'Stripe' && !!(p.stripe_payment_intent_id || booking.stripe_payment_intent_id);
+                        const depositAuthorized = depositViaStripe && (p.status === 'authorized' || booking.deposit_status === 'authorized');
+                        let label: string;
+                        if (isCancelled) label = '🔄 Stornato';
+                        else if (isDeposit && isPending) label = depositViaStripe
+                          ? (depositAuthorized ? '🔒 Cauzione trattenuta su carta (impegno, non addebito)' : '⏳ Cauzione Stripe da autorizzare')
+                          : '⏳ Cauzione da incassare all\'arrivo';
+                        else if (isPending) label = '⏳ Da Incassare';
+                        else label = '✅';
                         const labelCls = isCancelled ? 'text-red-700' : isPending ? (isDeposit ? 'text-purple-700' : 'text-yellow-800') : 'text-gray-800';
                         const subCls = isCancelled ? 'text-red-600' : isPending ? (isDeposit ? 'text-purple-600' : 'text-yellow-700') : 'text-gray-500';
                         return (
@@ -707,16 +720,26 @@ export default function BookingFinancials({ booking: initialBooking, onBookingUp
                       </div>
                       {p.reason === "Cauzione Danni" ? (
                         <>
+                          {/* Rilascio/restituzione: per la cauzione Stripe o già incassata; per la cauzione contante in attesa non c'è nulla da rilasciare */}
                           {p.status !== 'cancelled' && p.status !== 'completed' && (
-                            <button onClick={() => handleReturnDeposit(p)} className="bg-purple-500 text-white px-3 py-2 rounded text-[10px] font-bold shadow-sm hover:bg-purple-600 uppercase flex items-center gap-1">
-                              <Undo2 className="w-3 h-3" /> {isPending ? 'Rilascia' : 'Restituisci'}
-                            </button>
+                            (p.payment_method === 'Stripe' || p.status === 'confirmed' || !!p.stripe_payment_intent_id || !!booking.stripe_payment_intent_id) ? (
+                              <button onClick={() => handleReturnDeposit(p)} className="bg-purple-500 text-white px-3 py-2 rounded text-[10px] font-bold shadow-sm hover:bg-purple-600 uppercase flex items-center gap-1">
+                                <Undo2 className="w-3 h-3" /> {isPending ? 'Rilascia' : 'Restituisci'}
+                              </button>
+                            ) : null
                           )}
-                          {/* Incasso reale della cauzione: solo se addebitata (danni). Per Stripe non autorizzato serve prima l'autorizzazione. */}
+                          {/* Incasso reale della cauzione solo se c'è un impegno/autorizzazione da chiudere.
+                              Per la cauzione contante basta "Conferma Incasso" standard. */}
                           {isPending && !isCancelled && (
-                            <button onClick={() => handleConfirmPayment(p.id)} title="Addebita la cauzione (es. danni)" className="bg-emerald-50 text-emerald-700 border border-emerald-200 px-3 py-2 rounded text-[10px] font-bold shadow-sm hover:bg-emerald-100 uppercase">
-                              Incassa cauzione
-                            </button>
+                            (p.status === 'scheduled' && (booking.deposit_status === 'authorized' || p.payment_method === 'Stripe')) ? (
+                              <button onClick={() => handleConfirmPayment(p.id)} title="Addebita la cauzione (es. danni)" className="bg-emerald-50 text-emerald-700 border border-emerald-200 px-3 py-2 rounded text-[10px] font-bold shadow-sm hover:bg-emerald-100 uppercase">
+                                Incassa cauzione
+                              </button>
+                            ) : (
+                              <button onClick={() => handleConfirmPayment(p.id)} className="bg-emerald-500 text-white px-3 py-2 rounded text-[10px] font-bold shadow-sm hover:bg-emerald-600 uppercase">
+                                Conferma Incasso
+                              </button>
+                            )
                           )}
                         </>
                       ) : (

@@ -43,7 +43,8 @@ export async function POST(req: NextRequest) {
   if (!orgId) return NextResponse.json({ error: "Non autorizzato" }, { status: 401 });
 
   try {
-    const { booking_id, guest_name, guest_email, property_id, amount, reason, capture_method } = await req.json();
+    const body = await req.json();
+    const { booking_id, guest_name, guest_email, property_id, amount, reason, capture_method, immediate } = body;
 
     const value = Number(amount);
     if (!value || value <= 0) return NextResponse.json({ error: "Importo non valido" }, { status: 400 });
@@ -84,39 +85,26 @@ export async function POST(req: NextRequest) {
     if (!effectiveGuestName) return NextResponse.json({ error: "Nome ospite richiesto" }, { status: 400 });
     if (!effectiveGuestEmail) return NextResponse.json({ error: "Email ospite richiesta" }, { status: 400 });
 
-    const pi = await stripe.paymentIntents.create({
-      amount: Math.round(value * 100),
-      currency: "eur",
-      capture_method: capture_method === "manual" ? "manual" : "automatic",
-      description: reason || "Pagamento",
-      metadata: {
-        organization_id: orgId,
-        property_id: effectivePropertyId || "",
-        booking_id: booking_id || "",
-        guest_name: effectiveGuestName,
-        guest_email: effectiveGuestEmail,
-        reason: reason || "",
-      },
-      automatic_payment_methods: { enabled: true },
-    });
-
+    const effectiveCaptureMethod = capture_method === "manual" ? "manual" : "automatic";
     const origin = req.headers.get("origin") || process.env.NEXT_PUBLIC_SITE_URL || "";
-    const paymentLink = `${origin}/stripe-pay/${pi.id}`;
 
+    // Il PaymentIntent viene creato SU RICHIESTA (quando l'ospite clicca "Autorizza"/"Paga").
+    // Qui registriamo solo la voce "in attesa": appena il PaymentIntent esiste (creato al click),
+    // aggiorniamo la riga con payment_intent_id/payment_link reali.
     const { data: row, error: insertError } = await supabase
       .from("stripe_transactions")
       .insert({
         organization_id: orgId,
         property_id: effectivePropertyId,
         booking_id: booking_id || null,
-        payment_intent_id: pi.id,
+        payment_intent_id: null,
         guest_name: effectiveGuestName,
         guest_email: effectiveGuestEmail,
         amount: value,
         reason: reason || null,
-        capture_method: capture_method === "manual" ? "manual" : "automatic",
+        capture_method: effectiveCaptureMethod,
         status: "pending",
-        payment_link: paymentLink,
+        payment_link: null,
       })
       .select()
       .single();
@@ -126,7 +114,30 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Errore nel salvataggio transazione" }, { status: 500 });
     }
 
-    return NextResponse.json({ transaction: row, payment_link: paymentLink }, { status: 201 });
+    // Se il chiamante chiede subito il link (es. creazione manuale da pagina /stripe), crea il PI ora.
+    if (immediate === true) {
+      const pi = await stripe.paymentIntents.create({
+        amount: Math.round(value * 100),
+        currency: "eur",
+        capture_method: effectiveCaptureMethod,
+        description: reason || "Pagamento",
+        metadata: {
+          organization_id: orgId,
+          property_id: effectivePropertyId || "",
+          booking_id: booking_id || "",
+          guest_name: effectiveGuestName,
+          guest_email: effectiveGuestEmail,
+          reason: reason || "",
+          stripe_tx_id: row.id,
+        },
+        automatic_payment_methods: { enabled: true },
+      });
+      const paymentLink = `${origin}/stripe-pay/${pi.id}`;
+      await supabase.from("stripe_transactions").update({ payment_intent_id: pi.id, payment_link: paymentLink }).eq("id", row.id);
+      return NextResponse.json({ transaction: { ...row, payment_intent_id: pi.id, payment_link: paymentLink }, payment_link: paymentLink }, { status: 201 });
+    }
+
+    return NextResponse.json({ transaction: row, payment_link: null, pending_creation: true }, { status: 201 });
   } catch (err: any) {
     console.error("[stripe/transactions]", err);
     return NextResponse.json({ error: err.message }, { status: 500 });

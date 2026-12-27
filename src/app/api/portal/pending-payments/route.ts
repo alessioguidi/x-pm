@@ -52,40 +52,65 @@ export async function GET(req: NextRequest) {
       // Transazioni Stripe create dal gestionale e collegate alla prenotazione (non ancora saldate)
       // Escludiamo i pagamenti aggregati del portale (hanno tx_ids nei metadata): nascono già
       // collegati alle voci Prima Nota e non vanno mostrati come voce separata.
+      // Include anche le voci Stripe create dal gestionale SENZA PaymentIntent (nascerà al click
+      // del cliente su "Autorizza"/"Paga").
       supabase
         .from("stripe_transactions")
         .select("id, payment_intent_id, reason, amount, status, payment_link, created_at, capture_method")
         .eq("booking_id", bookingId)
-        .not("payment_intent_id", "is", null)
         .in("status", ["pending", "processing"])
         .order("created_at", { ascending: true }),
     ]);
 
     // Payments salvati da pay-pending: dal PaymentIntent leggiamo i metadata tx_ids e li escludiamo
     // dalla lista Stripe "singola" (sono già le voci Prima Nota in cash_transactions).
+    // Inoltre validiamo ogni PI residuo su Stripe: se inesistente (account/ambiente cambiato) o annullato
+    // o già pagato, non è più un pagamento in sospeso e non va mostrato al cliente.
     const aggregatePiIds = new Set<string>();
-    try {
-      const { data: aggregateRows } = await supabase
-        .from("stripe_transactions")
-        .select("payment_intent_id")
-        .eq("booking_id", bookingId)
-        .in("status", ["pending", "processing"])
-        .not("payment_intent_id", "is", null);
-      for (const r of (aggregateRows || []) as any[]) {
-        if (!r.payment_intent_id) continue;
-        try {
-          const pi = await stripe.paymentIntents.retrieve(r.payment_intent_id);
-          if (pi.metadata?.tx_ids) aggregatePiIds.add(r.payment_intent_id);
-        } catch { /* ignora */ }
+    const invalidPiIds = new Set<string>();
+    const succeededPiIds = new Set<string>();
+    const staleRowIds: string[] = [];
+    const stripeTxRows = ((stripeRes.data || []) as any[]).filter(
+      (s: any) => s.payment_intent_id
+    );
+    const uniquePis = Array.from(new Set(stripeTxRows.map((s: any) => s.payment_intent_id)));
+    await Promise.all(uniquePis.map(async (piId: string) => {
+      try {
+        const pi = await stripe.paymentIntents.retrieve(piId);
+        if (pi.metadata?.tx_ids) aggregatePiIds.add(piId);
+        if (pi.status === "succeeded") { succeededPiIds.add(piId); staleRowIds.push(piId); return; }
+        if (pi.status === "canceled") { invalidPiIds.add(piId); staleRowIds.push(piId); return; }
+      } catch (e: any) {
+        // 404 resource_missing: il PaymentIntent non esiste più su Stripe → voce non pagabile
+        if (e?.code === "resource_missing" || e?.statusCode === 404 || e?.raw?.statusCode === 404) {
+          invalidPiIds.add(piId);
+          staleRowIds.push(piId);
+        }
+        // altri errori (rete, config): lascia la voce in sospeso per non nascondere pagamenti validi
       }
-    } catch { /* ignora */ }
+    }));
+    if (staleRowIds.length > 0) {
+      try {
+        const nowIso = new Date().toISOString();
+        await Promise.all(staleRowIds.map(async (piId: string) => {
+          if (succeededPiIds.has(piId)) {
+            await supabase.from("stripe_transactions").update({ status: "succeeded", paid_at: nowIso }).eq("payment_intent_id", piId).in("status", ["pending", "processing"]);
+          } else {
+            await supabase.from("stripe_transactions").update({ status: "cancelled" }).eq("payment_intent_id", piId).in("status", ["pending", "processing"]);
+          }
+        }));
+      } catch { /* ignora: la filtrazione sotto basta comunque a non mostrarle */ }
+    }
 
     // La cauzione (impegno / pre-autorizzazione) non è un pagamento: NON va nei "pagamenti da saldare"
     // e non deve bloccare il check-in. Viene gestita separatamente nel portale (sezione Cauzione).
     const isCautionStripe = (s: any) => s.reason === "Cauzione Danni";
     const allCashRows = (pendingRes.data || []) as any[];
     const stripeRows = ((stripeRes.data || []) as any[]).filter(
-      (s: any) => !(s.payment_intent_id && aggregatePiIds.has(s.payment_intent_id))
+      (s: any) =>
+        !(s.payment_intent_id && aggregatePiIds.has(s.payment_intent_id)) &&
+        !(s.payment_intent_id && invalidPiIds.has(s.payment_intent_id)) &&
+        !(s.payment_intent_id && succeededPiIds.has(s.payment_intent_id))
     );
     const due = allCashRows.filter(p => Number(p.amount) > 0 && p.reason !== "Cauzione Danni");
 
@@ -103,9 +128,8 @@ export async function GET(req: NextRequest) {
     const linkedPiIds = new Set(allCashRows.map((p: any) => p.stripe_payment_intent_id).filter(Boolean));
     const stripeUnmatched = stripeRows.filter(
       (s: any) =>
-        s.payment_intent_id &&
         Number(s.amount) > 0 &&
-        !linkedPiIds.has(s.payment_intent_id) &&
+        (!s.payment_intent_id || !linkedPiIds.has(s.payment_intent_id)) &&
         !hasMatchingCashTx(s)
     );
     const existingStripePayments = stripeUnmatched.filter((s: any) => !isCautionStripe(s));
@@ -127,7 +151,8 @@ export async function GET(req: NextRequest) {
         notes: null,
         created_at: s.created_at,
         stripe_payment_link: s.payment_link || null,
-        stripe_payment_intent_id: s.payment_intent_id,
+        stripe_payment_intent_id: s.payment_intent_id || null,
+        pending_creation: !s.payment_intent_id,
       })),
     ].sort((a: any, b: any) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
 

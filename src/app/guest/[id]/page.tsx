@@ -98,8 +98,16 @@ function GuestPortalPage({ bookingId }: { bookingId: string }) {
       // Le voci Stripe collegate a un proprio PaymentIntent si pagano con il loro link;
       // le altre confluiscono nel pagamento aggregato ("Paga")
       const enriched = items.map((p: any) =>
-        p.payment_method === "Stripe" && p.stripe_payment_intent_id
-          ? { ...p, payUrl: p.stripe_payment_link || `${window.location.origin}/stripe-pay/${p.stripe_payment_intent_id}` }
+        p.payment_method === "Stripe"
+          ? {
+              ...p,
+              // Le voci Stripe create dal gestionale si pagano con pulsante dedicato, anche se il
+              // PaymentIntent non è ancora stato creato (nasce al click).
+              payUrl: p.stripe_payment_intent_id
+                ? (p.stripe_payment_link || `${window.location.origin}/stripe-pay/${p.stripe_payment_intent_id}`)
+                : "__pending__",
+              canPayOnline: true,
+            }
           : p
       );
       setPendingPayments(enriched);
@@ -128,8 +136,13 @@ function GuestPortalPage({ bookingId }: { bookingId: string }) {
       }
       rawCautions = dedupByKey(rawCautions);
       setCautionPayments(rawCautions.map((p: any) =>
-        p.payment_method === "Stripe" && p.stripe_payment_intent_id
-          ? { ...p, payUrl: p.stripe_payment_link || `${window.location.origin}/stripe-pay/${p.stripe_payment_intent_id}` }
+        p.payment_method === "Stripe"
+          ? {
+              ...p,
+              payUrl: p.stripe_payment_intent_id
+                ? (p.stripe_payment_link || `${window.location.origin}/stripe-pay/${p.stripe_payment_intent_id}`)
+                : "__pending__",
+            }
           : p
       ));
       setRegisteredGuests(guestsRes.count || 0);
@@ -224,25 +237,28 @@ function GuestPortalPage({ bookingId }: { bookingId: string }) {
   const checkOutEnabled = showCheckOut && pendingTotal <= 0 && checkInCompleted;
 
   const handlePayStripeItem = async (p: any) => {
-    if (!p.stripe_payment_intent_id) {
-      router.push(p.payUrl);
-      return;
-    }
     setPaying(true);
     try {
+      const payload = p.stripe_payment_intent_id
+        ? { payment_intent_id: p.stripe_payment_intent_id }
+        : { stripe_transaction_id: p.id, booking_id: bookingId };
       const res = await fetch("/api/stripe/pay-single", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ payment_intent_id: p.stripe_payment_intent_id }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) {
-        // Pagamento già saldato o non più disponibile: ricarica lo stato dal server
-        if (data.state === "succeeded" || data.state === "cancelled") {
+        // Pagamento già saldato/autorizzato o non più disponibile: ricarica lo stato dal server
+        if (["succeeded", "authorized", "cancelled", "canceled"].includes(data.state)) {
           window.location.reload();
           return;
         }
         throw new Error(data.error || "Pagamento non disponibile");
+      }
+      if (data.state === "authorized" || data.state === "succeeded") {
+        window.location.reload();
+        return;
       }
       router.push(data.payment_link || p.payUrl);
     } catch (err: any) {
