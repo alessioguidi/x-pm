@@ -176,6 +176,16 @@ export async function GET(req: NextRequest) {
     //  (b) voce Prima Nota "Cauzione Danni" Stripe (legacy) senza riga stripe_transactions associata
     // Va mostrata UNA sola volta: preferiamo la riga stripe_transactions (serve per creare il PI
     // al click con stripe_transaction_id); in mancanza usiamo la voce Prima Nota.
+    //
+    // Oltre a quanto sopra, se la cauzione è già stata chiusa (deposit_status authorized/captured/
+    // released/cancelled) o non c'è più richiesta, non deve più restare in "da autorizzare":
+    // se c'è una pre-autorizzazione attiva la mostriamo come authorized (impegno attivo);
+    // se invece la cauzione è annullata/rilasciata la togliamo del tutto.
+    const depositStatus = ((booking as any).deposit_status || "pending") as string;
+    const depositClosed = ["authorized", "captured", "released", "cancelled"].includes(depositStatus);
+    const depositDismissed = depositStatus === "released" || depositStatus === "cancelled";
+    const depositAuthorized = depositStatus === "authorized" || depositStatus === "captured";
+
     const cautionStripeRows = stripeRows.filter(
       (s: any) => isCautionStripe(s) && Number(s.amount) > 0
     );
@@ -219,7 +229,18 @@ export async function GET(req: NextRequest) {
         pending_creation: !p.stripe_payment_intent_id,
       }));
 
-    return NextResponse.json({ payments, total, cautions: [...cautionFromStripeRows, ...cautionCashUnlinked] });
+    // Applica lo stato della cauzione della booking:
+    // - authorized/captured → la cauzione è chiusa, mostrala come impegno attivo (authorized: true)
+    // - released/cancelled → la cauzione è annullata/rilasciata, non deve più comparire in "da autorizzare"
+    // - pending → resta "da autorizzare" (autorizzato: false) come prima
+    let cautionsOut = [...cautionFromStripeRows, ...cautionCashUnlinked];
+    if (depositDismissed) {
+      cautionsOut = [];
+    } else if (depositAuthorized) {
+      cautionsOut = cautionsOut.map((c: any) => ({ ...c, authorized: true }));
+    }
+
+    return NextResponse.json({ payments, total, cautions: cautionsOut });
   } catch (err: any) {
     console.error("[portal/pending-payments]", err);
     return NextResponse.json({ error: err.message }, { status: 500 });
