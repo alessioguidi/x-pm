@@ -17,7 +17,9 @@ const supabase = createClient(
  */
 export async function POST(req: NextRequest) {
   try {
-    const { payment_intent_id, stripe_transaction_id, booking_id } = await req.json();
+    const body = await req.json();
+    const { stripe_transaction_id, booking_id } = body;
+    let payment_intent_id: string | undefined = body.payment_intent_id;
     if (!payment_intent_id && !stripe_transaction_id) {
       return NextResponse.json({ error: "payment_intent_id o stripe_transaction_id richiesto" }, { status: 400 });
     }
@@ -39,6 +41,108 @@ export async function POST(req: NextRequest) {
         .eq("payment_intent_id", payment_intent_id)
         .maybeSingle();
       tx = existing;
+    }
+
+    // Caso legacy: il portale ha ricevuto una voce Prima Nota cauzione Stripe (id = cash_transactions.id)
+    // oppure un payment_intent_id non ancora presente in stripe_transactions.
+    // Risolviamo la stripe_transactions corrispondente (per PI, oppure creata ora dalla booking).
+    if (!tx && payment_intent_id) {
+      // PI già esistente ma senza riga stripe_transactions: crea la riga al volo da Stripe
+      try {
+        const pi = await stripe.paymentIntents.retrieve(payment_intent_id);
+        const { data: created } = await supabase
+          .from("stripe_transactions")
+          .insert({
+            organization_id: pi.metadata?.organization_id || null,
+            property_id: pi.metadata?.property_id || null,
+            booking_id: pi.metadata?.booking_id || null,
+            payment_intent_id: pi.id,
+            guest_name: pi.metadata?.guest_name || null,
+            guest_email: pi.metadata?.guest_email || null,
+            amount: pi.amount / 100,
+            reason: pi.metadata?.reason || pi.description || "Pagamento",
+            capture_method: pi.capture_method === "manual" ? "manual" : "automatic",
+            status: "pending",
+            payment_link: `${origin}/stripe-pay/${pi.id}`,
+          })
+          .select()
+          .single();
+        tx = created;
+      } catch {
+        return NextResponse.json({ error: "PaymentIntent non trovato" }, { status: 404 });
+      }
+    }
+
+    if (!tx && stripe_transaction_id) {
+      // L'id ricevuto è una voce Prima Nota (cash_transactions) non collegata a una stripe_transactions:
+      // cerca una stripe_transactions pending per la stessa booking/cauzione, altrimenti la crea ora.
+      const { data: cashRow } = await supabase
+        .from("cash_transactions")
+        .select("id, reason, amount, payment_method, booking_id, organization_id, property_id, stripe_payment_intent_id")
+        .eq("id", stripe_transaction_id)
+        .maybeSingle();
+      if (cashRow?.stripe_payment_intent_id) {
+        payment_intent_id = cashRow.stripe_payment_intent_id;
+      }
+      if (payment_intent_id) {
+        const { data: byPi } = await supabase
+          .from("stripe_transactions")
+          .select("*")
+          .eq("payment_intent_id", payment_intent_id)
+          .maybeSingle();
+        tx = byPi;
+      }
+      if (!tx && cashRow) {
+        const { data: existing } = await supabase
+          .from("stripe_transactions")
+          .select("*")
+          .eq("booking_id", cashRow.booking_id)
+          .eq("reason", cashRow.reason)
+          .in("status", ["pending", "processing"])
+          .order("created_at", { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        tx = existing;
+        if (!tx) {
+          // Legge il contatto CRM/booking per nome ed email aggiornati
+          const { data: bk } = await supabase
+            .from("bookings")
+            .select("guest_name, guest_email, contact_id")
+            .eq("id", cashRow.booking_id)
+            .maybeSingle();
+          let gName = bk?.guest_name || null;
+          let gEmail = bk?.guest_email || null;
+          if ((bk as any)?.contact_id) {
+            const { data: c } = await supabase
+              .from("contacts")
+              .select("first_name, last_name, email")
+              .eq("id", (bk as any).contact_id)
+              .maybeSingle();
+            if (c) {
+              gName = `${c.first_name || ""} ${c.last_name || ""}`.trim() || gName;
+              gEmail = c.email || gEmail;
+            }
+          }
+          const { data: created } = await supabase
+            .from("stripe_transactions")
+            .insert({
+              organization_id: cashRow.organization_id,
+              property_id: cashRow.property_id,
+              booking_id: cashRow.booking_id,
+              payment_intent_id: null,
+              guest_name: gName,
+              guest_email: gEmail,
+              amount: cashRow.amount,
+              reason: cashRow.reason,
+              capture_method: cashRow.reason === "Cauzione Danni" ? "manual" : "automatic",
+              status: "pending",
+              payment_link: null,
+            })
+            .select()
+            .single();
+          tx = created;
+        }
+      }
     }
 
     if (!tx) return NextResponse.json({ error: "Transazione non trovata" }, { status: 404 });

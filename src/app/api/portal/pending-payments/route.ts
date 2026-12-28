@@ -170,45 +170,56 @@ export async function GET(req: NextRequest) {
 
     const total = payments.reduce((sum: number, p: any) => sum + Number(p.amount), 0);
 
-    // Cauzioni Stripe pendenti (impegno / pre-autorizzazione): info separata, non sono pagamenti.
-    // Dedup robusta: per PaymentIntent (se collegato) oppure per importo + causale.
-    const cautionFromCash = allCashRows.filter(
+    // Cauzione Stripe pendente (impegno / pre-autorizzazione): info separata, NON è un pagamento.
+    // Può esistere come:
+    //  (a) riga stripe_transactions pending (la voce "preparata" dal gestionale, con o senza PaymentIntent)
+    //  (b) voce Prima Nota "Cauzione Danni" Stripe (legacy) senza riga stripe_transactions associata
+    // Va mostrata UNA sola volta: preferiamo la riga stripe_transactions (serve per creare il PI
+    // al click con stripe_transaction_id); in mancanza usiamo la voce Prima Nota.
+    const cautionStripeRows = stripeRows.filter(
+      (s: any) => isCautionStripe(s) && Number(s.amount) > 0
+    );
+    const cautionFromStripeRows = cautionStripeRows.map((s: any) => ({
+      id: s.id,
+      source: "stripe_transaction" as const,
+      reason: s.reason || "Cauzione Danni",
+      amount: Number(s.amount),
+      payment_method: "Stripe",
+      capture_method: s.capture_method || "manual",
+      notes: null,
+      created_at: s.created_at,
+      stripe_payment_link: s.payment_link || null,
+      stripe_payment_intent_id: s.payment_intent_id || null,
+      pending_creation: !s.payment_intent_id,
+    }));
+    // Se esiste già la riga stripe_transactions per la cauzione, la voce Prima Nota corrispondente
+    // è la stessa cauzione: non la mostriamo come duplicato.
+    const cashCautions = allCashRows.filter(
       (p: any) => p.reason === "Cauzione Danni" && p.payment_method === "Stripe" && Number(p.amount) > 0
-    ).map((p: any) => {
-      const matchedStripe = stripeRows.find((s: any) =>
-        (p.stripe_payment_intent_id && s.payment_intent_id === p.stripe_payment_intent_id) ||
-        (Math.abs(Number(s.amount || 0) - Number(p.amount || 0)) < 0.01 && (!s.reason || s.reason === p.reason))
-      );
-      return {
+    );
+    const cautionCashUnlinked = cashCautions
+      .filter((p: any) => {
+        const dup = cautionFromStripeRows.some((s: any) =>
+          (p.stripe_payment_intent_id && s.stripe_payment_intent_id === p.stripe_payment_intent_id) ||
+          (Math.abs(Number(s.amount || 0) - Number(p.amount || 0)) < 0.01)
+        );
+        return !dup;
+      })
+      .map((p: any) => ({
         id: p.id,
         source: "cash_transaction" as const,
         reason: p.reason,
         amount: Number(p.amount),
         payment_method: "Stripe",
-        capture_method: matchedStripe?.capture_method || "manual",
+        capture_method: "manual",
         notes: p.notes || null,
         created_at: p.created_at,
-        stripe_payment_link: p.stripe_payment_link || matchedStripe?.payment_link || null,
-        stripe_payment_intent_id: p.stripe_payment_intent_id || matchedStripe?.payment_intent_id || null,
-      };
-    });
-    const usedCautionPi = new Set(cautionFromCash.map((c: any) => c.stripe_payment_intent_id).filter(Boolean));
-    const cautions = stripeUnmatched
-      .filter((s: any) => isCautionStripe(s) && !usedCautionPi.has(s.payment_intent_id) && !hasMatchingCashTx(s))
-      .map((s: any) => ({
-        id: s.id,
-        source: "stripe_transaction" as const,
-        reason: s.reason || "Cauzione Danni",
-        amount: Number(s.amount),
-        payment_method: "Stripe",
-        capture_method: s.capture_method || "manual",
-        notes: null,
-        created_at: s.created_at,
-        stripe_payment_link: s.payment_link || null,
-        stripe_payment_intent_id: s.payment_intent_id,
+        stripe_payment_link: p.stripe_payment_link || null,
+        stripe_payment_intent_id: p.stripe_payment_intent_id || null,
+        pending_creation: !p.stripe_payment_intent_id,
       }));
 
-    return NextResponse.json({ payments, total, cautions: [...cautionFromCash, ...cautions] });
+    return NextResponse.json({ payments, total, cautions: [...cautionFromStripeRows, ...cautionCashUnlinked] });
   } catch (err: any) {
     console.error("[portal/pending-payments]", err);
     return NextResponse.json({ error: err.message }, { status: 500 });
