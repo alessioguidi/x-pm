@@ -25,15 +25,39 @@ export async function POST(req: NextRequest) {
     };
 
     const newStatus = statusMap[pi.status] || pi.status;
-    const patch: any = { status: newStatus };
+    const patch: any = {};
     if (pi.status === "succeeded") patch.paid_at = new Date().toISOString();
+    // Una cauzione in pre-autorizzazione NON va mai segnata "cancelled" al solo giro di confirm:
+    // il "canceled" di Stripe può essere un errore/ambiente e cancellerebbe la voce. Per le cauzioni
+    // (capture_method manual) scriviamo solo se autorizzata/pagata; per il resto aggiorniamo lo stato.
+    const isManualCapture = pi.capture_method === "manual";
+    if (pi.status === "canceled" && isManualCapture) {
+      // non scrivere cancelled per una cauzione
+    } else {
+      patch.status = newStatus;
+    }
+    const doUpdate = Object.keys(patch).length > 0;
 
-    const { data, error } = await supabase
-      .from("stripe_transactions")
-      .update(patch)
-      .eq("payment_intent_id", payment_intent_id)
-      .select()
-      .maybeSingle();
+    let data: any = null;
+    let error: any = null;
+    if (doUpdate) {
+      const res = await supabase
+        .from("stripe_transactions")
+        .update(patch)
+        .eq("payment_intent_id", payment_intent_id)
+        .select()
+        .maybeSingle();
+      data = res.data;
+      error = res.error;
+    } else {
+      const res = await supabase
+        .from("stripe_transactions")
+        .select("*")
+        .eq("payment_intent_id", payment_intent_id)
+        .maybeSingle();
+      data = res.data;
+      error = res.error;
+    }
 
     if (error) {
       console.error("[stripe/transactions/confirm]", error);

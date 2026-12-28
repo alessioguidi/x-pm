@@ -149,28 +149,38 @@ export async function POST(req: NextRequest) {
 
     // Se il PaymentIntent esiste già, controllane lo stato
     if (tx.payment_intent_id) {
-      let pi;
+      let pi: any = null;
+      let piMissing = false;
       try {
         pi = await stripe.paymentIntents.retrieve(tx.payment_intent_id);
-      } catch {
-        return NextResponse.json({ state: "missing", error: "PaymentIntent non trovato" }, { status: 404 });
+      } catch (e: any) {
+        // Il PI può non esistere più su Stripe (annullato/ambiente diverso): NON bloccare il cliente,
+        // ricreamolo al volo con la stessa voce (per cauzione: capture_method manual → pre-autorizzazione).
+        piMissing = true;
       }
-      if (pi.status === "succeeded") {
-        await supabase.from("stripe_transactions").update({ status: "succeeded", paid_at: new Date().toISOString() }).eq("id", tx.id);
-        return NextResponse.json({ state: "succeeded" });
-      }
-      if (pi.status === "requires_capture") {
-        await supabase.from("stripe_transactions").update({ status: "authorized" }).eq("id", tx.id);
-        if (booking_id || pi.metadata?.booking_id) {
-          await supabase.from("bookings").update({ deposit_status: "authorized" }).eq("id", booking_id || pi.metadata.booking_id);
+      if (!piMissing && pi) {
+        if (pi.status === "succeeded") {
+          await supabase.from("stripe_transactions").update({ status: "succeeded", paid_at: new Date().toISOString() }).eq("id", tx.id);
+          return NextResponse.json({ state: "succeeded" });
         }
-        return NextResponse.json({ state: "authorized" });
+        if (pi.status === "requires_capture") {
+          await supabase.from("stripe_transactions").update({ status: "authorized" }).eq("id", tx.id);
+          if (booking_id || pi.metadata?.booking_id) {
+            await supabase.from("bookings").update({ deposit_status: "authorized" }).eq("id", booking_id || pi.metadata.booking_id);
+          }
+          return NextResponse.json({ state: "authorized" });
+        }
+        if (pi.status !== "requires_payment_method" && pi.status !== "requires_confirmation") {
+          return NextResponse.json({ state: pi.status, error: "Pagamento non più disponibile" }, { status: 409 });
+        }
+        const paymentLink = tx.payment_link || `${origin}/stripe-pay/${tx.payment_intent_id}`;
+        return NextResponse.json({ payment_link: paymentLink, payment_intent_id: tx.payment_intent_id, state: "open" });
       }
-      if (pi.status !== "requires_payment_method" && pi.status !== "requires_confirmation") {
-        return NextResponse.json({ state: pi.status, error: "Pagamento non più disponibile" }, { status: 409 });
+      if (piMissing) {
+        // Il vecchio PaymentIntent non esiste (cancellato/ambiente): annulla la riga e ricrea al click
+        await supabase.from("stripe_transactions").update({ status: "pending", payment_intent_id: null, payment_link: null }).eq("id", tx.id);
+        tx = { ...tx, status: "pending", payment_intent_id: null, payment_link: null };
       }
-      const paymentLink = tx.payment_link || `${origin}/stripe-pay/${tx.payment_intent_id}`;
-      return NextResponse.json({ payment_link: paymentLink, payment_intent_id: tx.payment_intent_id, state: "open" });
     }
 
     // PaymentIntent NON ancora creato: nasce ORA, al click del cliente

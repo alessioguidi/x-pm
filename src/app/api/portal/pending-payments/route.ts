@@ -62,20 +62,13 @@ export async function GET(req: NextRequest) {
 
     // Payments salvati da pay-pending: dal PaymentIntent leggiamo i metadata tx_ids e li escludiamo
     // dalla lista Stripe "singola" (sono già le voci Prima Nota in cash_transactions).
-    // Inoltre validiamo ogni PI residuo su Stripe: se inesistente (account/ambiente cambiato) o annullato
-    // o già pagato, non è più un pagamento in sospeso e non va mostrato al cliente.
-    // IMPORTANTE: un 404 su /v1/payment_intents/:id può anche indicare modalità Stripe (test vs live)
-    // diversa da quella del gestionale (env STRIPE_MODE): in quel caso NON cancelliamo la riga, la
-    // mostriamo comunque con il suo link (così il cliente può ritentare quando l'ambiente è corretto).
-    const stripeMode = (process.env.STRIPE_MODE || "").toLowerCase();
-    const isModeMismatch = (e: any) => {
-      const msg = (e?.message || "").toLowerCase();
-      return msg.includes("test mode") || msg.includes("live mode");
-    };
+    //
+    // IMPORTANTE: questa è una GET e NON deve MAI modificare il database. Validiamo i PI solo per
+    // decidere cosa mostrare. Se un PI risulta pagato lo nascondiamo e basta; se non esiste (404)
+    // o è annullato mostriamo comunque la voce col suo link: il click su pay-single ricrea il PI
+    // se serve. Così nessuna GET può "cancellare" una voce in modo autorevole.
     const aggregatePiIds = new Set<string>();
-    const invalidPiIds = new Set<string>();
     const succeededPiIds = new Set<string>();
-    const staleRowIds: string[] = [];
     const stripeTxRows = ((stripeRes.data || []) as any[]).filter(
       (s: any) => s.payment_intent_id
     );
@@ -84,35 +77,11 @@ export async function GET(req: NextRequest) {
       try {
         const pi = await stripe.paymentIntents.retrieve(piId);
         if (pi.metadata?.tx_ids) aggregatePiIds.add(piId);
-        if (pi.status === "succeeded") { succeededPiIds.add(piId); staleRowIds.push(piId); return; }
-        if (pi.status === "canceled") { invalidPiIds.add(piId); staleRowIds.push(piId); return; }
-      } catch (e: any) {
-        // Se è un mismatch test/live non possiamo giudicare: lascia la voce visibile (non cancellare).
-        if (isModeMismatch(e)) return;
-        // 404 resource_missing: il PaymentIntent non esiste più su Stripe → voce non pagabile.
-        // Attenzione: può anche essere lo stesso ID creato in un altro account/modalità:
-        // in modo attivo (STRIPE_MODE=live|test) NON nascondere, mostra comunque la voce col link.
-        if (e?.code === "resource_missing" || e?.statusCode === 404 || e?.raw?.statusCode === 404) {
-          if (!stripeMode) {
-            invalidPiIds.add(piId);
-            staleRowIds.push(piId);
-          }
-        }
-        // altri errori (rete, config): lascia la voce in sospeso per non nascondere pagamenti validi
+        if (pi.status === "succeeded") succeededPiIds.add(piId);
+      } catch {
+        // 404 o errore: non nascondiamo e non scriviamo nulla. pay-single ricrea il PI al click.
       }
     }));
-    if (staleRowIds.length > 0) {
-      try {
-        const nowIso = new Date().toISOString();
-        await Promise.all(staleRowIds.map(async (piId: string) => {
-          if (succeededPiIds.has(piId)) {
-            await supabase.from("stripe_transactions").update({ status: "succeeded", paid_at: nowIso }).eq("payment_intent_id", piId).in("status", ["pending", "processing"]);
-          } else {
-            await supabase.from("stripe_transactions").update({ status: "cancelled" }).eq("payment_intent_id", piId).in("status", ["pending", "processing"]);
-          }
-        }));
-      } catch { /* ignora: la filtrazione sotto basta comunque a non mostrarle */ }
-    }
 
     // La cauzione (impegno / pre-autorizzazione) non è un pagamento: NON va nei "pagamenti da saldare"
     // e non deve bloccare il check-in. Viene gestita separatamente nel portale (sezione Cauzione).
@@ -121,7 +90,6 @@ export async function GET(req: NextRequest) {
     const stripeRows = ((stripeRes.data || []) as any[]).filter(
       (s: any) =>
         !(s.payment_intent_id && aggregatePiIds.has(s.payment_intent_id)) &&
-        !(s.payment_intent_id && invalidPiIds.has(s.payment_intent_id)) &&
         !(s.payment_intent_id && succeededPiIds.has(s.payment_intent_id))
     );
     const due = allCashRows.filter(p => Number(p.amount) > 0 && p.reason !== "Cauzione Danni");
