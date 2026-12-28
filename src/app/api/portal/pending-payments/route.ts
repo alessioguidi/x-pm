@@ -49,9 +49,7 @@ export async function GET(req: NextRequest) {
 
     const [pendingRes, stripeRes] = await Promise.all([
       pendingQuery(),
-      // Transazioni Stripe create dal gestionale e collegate alla prenotazione (non ancora saldate)
-      // Escludiamo i pagamenti aggregati del portale (hanno tx_ids nei metadata): nascono già
-      // collegati alle voci Prima Nota e non vanno mostrati come voce separata.
+      // Transazioni Stripe create dal gestionale e collegate alla prenotazione (non ancora saldate).
       // Include anche le voci Stripe create dal gestionale SENZA PaymentIntent (nascerà al click
       // del cliente su "Autorizza"/"Paga").
       supabase
@@ -66,6 +64,14 @@ export async function GET(req: NextRequest) {
     // dalla lista Stripe "singola" (sono già le voci Prima Nota in cash_transactions).
     // Inoltre validiamo ogni PI residuo su Stripe: se inesistente (account/ambiente cambiato) o annullato
     // o già pagato, non è più un pagamento in sospeso e non va mostrato al cliente.
+    // IMPORTANTE: un 404 su /v1/payment_intents/:id può anche indicare modalità Stripe (test vs live)
+    // diversa da quella del gestionale (env STRIPE_MODE): in quel caso NON cancelliamo la riga, la
+    // mostriamo comunque con il suo link (così il cliente può ritentare quando l'ambiente è corretto).
+    const stripeMode = (process.env.STRIPE_MODE || "").toLowerCase();
+    const isModeMismatch = (e: any) => {
+      const msg = (e?.message || "").toLowerCase();
+      return msg.includes("test mode") || msg.includes("live mode");
+    };
     const aggregatePiIds = new Set<string>();
     const invalidPiIds = new Set<string>();
     const succeededPiIds = new Set<string>();
@@ -81,10 +87,16 @@ export async function GET(req: NextRequest) {
         if (pi.status === "succeeded") { succeededPiIds.add(piId); staleRowIds.push(piId); return; }
         if (pi.status === "canceled") { invalidPiIds.add(piId); staleRowIds.push(piId); return; }
       } catch (e: any) {
-        // 404 resource_missing: il PaymentIntent non esiste più su Stripe → voce non pagabile
+        // Se è un mismatch test/live non possiamo giudicare: lascia la voce visibile (non cancellare).
+        if (isModeMismatch(e)) return;
+        // 404 resource_missing: il PaymentIntent non esiste più su Stripe → voce non pagabile.
+        // Attenzione: può anche essere lo stesso ID creato in un altro account/modalità:
+        // in modo attivo (STRIPE_MODE=live|test) NON nascondere, mostra comunque la voce col link.
         if (e?.code === "resource_missing" || e?.statusCode === 404 || e?.raw?.statusCode === 404) {
-          invalidPiIds.add(piId);
-          staleRowIds.push(piId);
+          if (!stripeMode) {
+            invalidPiIds.add(piId);
+            staleRowIds.push(piId);
+          }
         }
         // altri errori (rete, config): lascia la voce in sospeso per non nascondere pagamenti validi
       }
