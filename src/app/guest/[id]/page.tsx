@@ -212,27 +212,31 @@ function GuestPortalPage({ bookingId }: { bookingId: string }) {
   const checkInCompleted = registeredGuests >= totalGuests;
 
   // Cauzione richiesta e ancora da autorizzare (impegno non attivo).
-  // Se la cauzione è già state chiusa (captured/released/cancelled) o nessuno è dovuto per cassa,
-  // non va più richiesta: il cliente deve poter vedere i dati della casa.
+  // Se la cauzione è già stata chiusa (captured/released/cancelled) non va più richiesta.
   const depositSecurity = Number(booking.security_deposit || 0);
   const hasDepositDue = depositSecurity > 0;
   const depositStatus = booking.deposit_status || "pending";
-  // C'è ancora un impegno Stripe da autorizzare?
-  const pendingCaution = cautionPayments.some(p => !p.authorized);
+  // C'è ancora un impegno Stripe da autorizzare (voce cauzione in attesa)? Solo la cauzione
+  // Stripe (capture_method manual) è un impegno sulla carta: la cauzione contante NON va autorizzata.
+  const isCautionStripe = (p: any) => p.payment_method === "Stripe" || p.capture_method === "manual";
+  const cautionStripePending = cautionPayments.some(p => isCautionStripe(p) && !p.authorized);
+  const cautionCashPending = cautionPayments.some(p => !isCautionStripe(p) && !p.authorized);
   const depositClosed = depositStatus === "authorized" || depositStatus === "captured" || depositStatus === "released" || depositStatus === "cancelled";
+  // Cauzione "ok": nessuna cauzione richiesta, oppure chiusa/autorizzata, oppure già gestita come cassa
   const depositAuthorized = !hasDepositDue || depositClosed;
-  // Se non c'è nessun pagamento dovuto e nessuna cauzione effettivamente in attesa/pronta da autorizzare
-  // (es. cauzione rimossa/annullata), il cliente deve comunque vedere i dati della casa.
-  const nothingDue = pendingTotal <= 0 && !pendingCaution && cautionPayments.length === 0;
-  // Dettagli casa (arrivo, manuale, guide, numeri utili) visibili solo a tutto saldato + cauzione autorizzata
-  // oppure se non è più dovuto nulla (cauzione annullata/rimossa)
-  const canSeeHouseInfo = (pendingTotal <= 0 && depositAuthorized) || nothingDue;
+  // Se c'è una cauzione contante in attesa, la cauzione non è un impegno ma un incasso all'arrivo:
+  // non blocca l'accesso ai dati casa (solo i pagamenti reali bloccano).
+  const cautionCashOnly = !cautionStripePending && cautionCashPending;
+  // Se non c'è nessun pagamento dovuto e nessuna cauzione Stripe da autorizzare → tutto a posto
+  const nothingDue = pendingTotal <= 0 && !cautionStripePending && !cautionCashPending;
+  // Dettagli casa (arrivo, manuale, guide, numeri utili) visibili solo a tutto saldato + cauzione Stripe autorizzata
+  // oppure se non è più dovuto nulla / la cauzione è contante (incasso all'arrivo)
+  const canSeeHouseInfo = (pendingTotal <= 0 && depositAuthorized) || cautionCashOnly || nothingDue;
 
   const showCheckIn = booking.status !== 'cancelled';
   const showCheckOut = booking.status !== 'cancelled' && booking.checkout_submitted_at === null;
-  // Check-in bloccato finché ci sono PAGAMENTI in sospeso e la cauzione (se richiesta) non è autorizzata.
-  // Se non è dovuto più nulla (cauzione annullata/rimossa), il check-in torna attivo.
-  const checkInEnabled = showCheckIn && (nothingDue || depositAuthorized) && pendingTotal <= 0 && booking.checkout_submitted_at === null;
+  // Check-in bloccato finché ci sono PAGAMENTI in sospeso e la cauzione Stripe (se richiesta) non è autorizzata.
+  const checkInEnabled = showCheckIn && (nothingDue || depositAuthorized || cautionCashOnly) && pendingTotal <= 0 && booking.checkout_submitted_at === null;
 
   const checkOutEnabled = showCheckOut && pendingTotal <= 0 && checkInCompleted;
 
@@ -375,12 +379,14 @@ function GuestPortalPage({ bookingId }: { bookingId: string }) {
                         <span className="text-xs text-purple-600 block">
                           {p.authorized
                             ? "Impegno attivo sulla carta — nessun addebito"
-                            : "Pre-autorizzazione da confermare — nessun addebito"}
+                            : isCautionStripe(p)
+                              ? "Pre-autorizzazione da confermare — nessun addebito"
+                              : "Da versare all'arrivo"}
                         </span>
                       </div>
                       <div className="flex items-center gap-3 shrink-0">
                         <span className="font-bold text-gray-900">{Number(p.amount).toLocaleString("it-IT", { style: "currency", currency: "EUR" })}</span>
-                        {!p.authorized && p.payment_method === "Stripe" && !!p.payUrl && (
+                        {!p.authorized && isCautionStripe(p) && !!p.payUrl && (
                           <button
                             onClick={() => handlePayStripeItem(p)}
                             disabled={paying}
@@ -404,7 +410,7 @@ function GuestPortalPage({ bookingId }: { bookingId: string }) {
                     </div>
                   )}
                 </div>
-                {!depositAuthorized && (
+                {!depositAuthorized && cautionStripePending && (
                   <p className="text-xs text-amber-600 text-center mb-2 font-medium">
                     Autorizza la cauzione per sbloccare le informazioni di arrivo e la casa.
                   </p>
