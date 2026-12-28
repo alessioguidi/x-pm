@@ -238,7 +238,10 @@ function GuestPortalPage({ bookingId }: { bookingId: string }) {
   // Check-in bloccato finché ci sono PAGAMENTI in sospeso e la cauzione Stripe (se richiesta) non è autorizzata.
   const checkInEnabled = showCheckIn && (nothingDue || depositAuthorized || cautionCashOnly) && pendingTotal <= 0 && booking.checkout_submitted_at === null;
 
-  const checkOutEnabled = showCheckOut && pendingTotal <= 0 && checkInCompleted;
+  // Check-out attivo solo se: nessun pagamento in sospeso, cauzione (se Stripe) autorizzata,
+  // e check-in fatto (ospiti registrati ed eventualmente check-in completato).
+  // Senza questi requisiti il pulsante deve restare bloccato come il check-in.
+  const checkOutEnabled = showCheckOut && pendingTotal <= 0 && (nothingDue || depositAuthorized || cautionCashOnly) && checkInCompleted;
 
   const handlePayStripeItem = async (p: any) => {
     setPaying(true);
@@ -484,7 +487,7 @@ function GuestPortalPage({ bookingId }: { bookingId: string }) {
                 href={checkInEnabled ? `/guest/${booking.id}/checkin` : undefined}
                 onClick={e => { if (!checkInEnabled) e.preventDefault(); }}
                 className={`${checkInEnabled ? 'bg-blue-600 hover:bg-blue-700' : 'bg-gray-300 cursor-not-allowed'} text-white font-bold py-4 rounded-2xl transition flex items-center justify-center ${checkInEnabled ? 'shadow-lg' : 'opacity-70'}`}
-                title={checkInEnabled ? undefined : booking.checkout_submitted_at ? "Check-out già inviato" : pendingTotal > 0 ? "Paga le spese in sospeso per attivare il check-in" : "Prenotazione annullata"}
+                title={checkInEnabled ? undefined : booking.checkout_submitted_at ? "Check-out già inviato" : pendingTotal > 0 ? "Paga le spese in sospeso per attivare il check-in" : !depositAuthorized && cautionStripePending ? "Autorizza la cauzione per attivare il check-in" : "Prenotazione annullata"}
               >
                 {checkInEnabled ? <LogIn className="w-6 h-6 mr-2" /> : <Lock className="w-6 h-6 mr-2" />} Check-in
               </a>
@@ -492,7 +495,7 @@ function GuestPortalPage({ bookingId }: { bookingId: string }) {
                 href={checkOutEnabled ? `/guest/${booking.id}/checkout` : undefined}
                 onClick={e => { if (!checkOutEnabled) e.preventDefault(); }}
                 className={`${checkOutEnabled ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-gray-300 cursor-not-allowed'} text-white font-bold py-4 rounded-2xl transition flex items-center justify-center ${checkOutEnabled ? 'shadow-lg' : 'opacity-70'}`}
-                title={checkOutEnabled ? undefined : pendingTotal > 0 ? "Paga le spese in sospeso per attivare il check-out" : !checkInCompleted ? "Il check-out si attiva dopo aver completato il check-in" : "Completa il check-in per attivare il check-out"}
+                title={checkOutEnabled ? undefined : pendingTotal > 0 ? "Paga le spese in sospeso per attivare il check-out" : !depositAuthorized && cautionStripePending ? "Autorizza prima la cauzione per attivare il check-out" : !checkInCompleted ? "Il check-out si attiva dopo aver completato il check-in" : "Completa il check-in per attivare il check-out"}
               >
                 {checkOutEnabled ? <LogOut className="w-6 h-6 mr-2" /> : <Lock className="w-6 h-6 mr-2" />} Check-out
               </a>
