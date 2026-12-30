@@ -83,7 +83,9 @@ export async function POST(req: NextRequest) {
     }
 
     if (!effectiveGuestName) return NextResponse.json({ error: "Nome ospite richiesto" }, { status: 400 });
-    if (!effectiveGuestEmail) return NextResponse.json({ error: "Email ospite richiesta" }, { status: 400 });
+    // L'email è obbligatoria solo per le transazioni senza prenotazione (il form "Nuova Transazione").
+    // Per una prenotazione può mancare (ospiti senza contatto CRM): il PaymentIntent nasce comunque.
+    if (!booking_id && !effectiveGuestEmail) return NextResponse.json({ error: "Email ospite richiesta" }, { status: 400 });
 
     const effectiveCaptureMethod = capture_method === "manual" ? "manual" : "automatic";
     const origin = req.headers.get("origin") || process.env.NEXT_PUBLIC_SITE_URL || "";

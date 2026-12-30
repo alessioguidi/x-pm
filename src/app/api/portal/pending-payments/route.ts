@@ -150,8 +150,9 @@ export async function GET(req: NextRequest) {
     // se c'è una pre-autorizzazione attiva la mostriamo come authorized (impegno attivo);
     // se invece la cauzione è annullata/rilasciata la togliamo del tutto.
     const depositStatus = ((booking as any).deposit_status || "pending") as string;
-    const depositClosed = ["authorized", "captured", "released", "cancelled"].includes(depositStatus);
-    const depositDismissed = depositStatus === "released" || depositStatus === "cancelled";
+    // released/cancelled nascondevano anche una NUOVA cauzione creata dopo (deposit_status restava
+    // "released" finché il cliente non autorizza): mostriamo la cauzione corrente se presente,
+    // dichiarandola autorizzata solo se lo stato è authorized/captured.
     const depositAuthorized = depositStatus === "authorized" || depositStatus === "captured";
 
     const cautionStripeRows = stripeRows.filter(
@@ -202,9 +203,7 @@ export async function GET(req: NextRequest) {
     // - released/cancelled → la cauzione è annullata/rilasciata, non deve più comparire in "da autorizzare"
     // - pending → resta "da autorizzare" (autorizzato: false) come prima
     let cautionsOut = [...cautionFromStripeRows, ...cautionCashUnlinked];
-    if (depositDismissed) {
-      cautionsOut = [];
-    } else if (depositAuthorized) {
+    if (depositAuthorized) {
       cautionsOut = cautionsOut.map((c: any) => ({ ...c, authorized: true }));
     }
 

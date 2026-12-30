@@ -37,7 +37,7 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
 
   const { data: tx } = await supabase
     .from("stripe_transactions")
-    .select("id, payment_intent_id")
+    .select("id, payment_intent_id, booking_id, reason")
     .eq("id", id)
     .eq("organization_id", orgId)
     .single();
@@ -47,12 +47,23 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
   try {
     if (tx.payment_intent_id) {
       const pi = await stripe.paymentIntents.retrieve(tx.payment_intent_id);
-      if (pi.status === "requires_payment_method" || pi.status === "requires_confirmation" || pi.status === "processing") {
+      // Anche un impegno in pre-autorizzazione (requires_capture) va annullato:
+      // altrimenti il blocco sulla carta resta attivo anche se la riga sparisce dal DB.
+      // I PI già incassati (succeeded) non si annullano: lì serve un rimborso, non un cancel.
+      const isOpen = pi.status === "requires_payment_method" || pi.status === "requires_confirmation" || pi.status === "processing";
+      const isHold = pi.status === "requires_capture" && (tx.reason === "Cauzione Danni" || pi.capture_method === "manual");
+      if (isOpen || isHold) {
         await stripe.paymentIntents.cancel(tx.payment_intent_id);
       }
     }
   } catch (e) {
     console.error("[stripe/transactions] cancel on delete failed", e);
+    return NextResponse.json({ error: "Annullamento Stripe non riuscito: transazione non eliminata" }, { status: 502 });
+  }
+
+  // Se è una cauzione, la prenotazione torna "rilasciata" (niente più impegno attivo sul portale)
+  if (tx.reason === "Cauzione Danni" && tx.booking_id) {
+    await supabase.from("bookings").update({ deposit_status: "released" }).eq("id", tx.booking_id);
   }
 
   const { error } = await supabase.from("stripe_transactions").delete().eq("id", id).eq("organization_id", orgId);

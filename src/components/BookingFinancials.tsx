@@ -233,6 +233,11 @@ export default function BookingFinancials({ booking: initialBooking, onBookingUp
               stripe_payment_link: data.payment_link,
               payment_method: 'Stripe',
             }).eq('id', insertedPayment.id);
+            // Nuova cauzione Stripe: riapre l'impegno sulla prenotazione (se prima era released/cancelled),
+            // così il portale mostra di nuovo il pulsante Autorizza.
+            if (isDeposit) {
+              await supabase.from('bookings').update({ deposit_status: 'pending' }).eq('id', booking.id);
+            }
           } else {
             toast.error("Pagamento salvato ma il link Stripe non è stato creato");
           }
@@ -254,10 +259,31 @@ export default function BookingFinancials({ booking: initialBooking, onBookingUp
     if (target?.reason === 'Cauzione Danni') {
       // Cauzione CONTANTE (o non-Stripe): è un incasso all'arrivo come gli altri → conferma semplice.
       // Solo la cauzione Stripe pre-autorizzata (impegno sulla carta) richiede di ADDEBITARE la carta (capture).
-      const isStripeDeposit = target.payment_method === 'Stripe' && !!(target.stripe_payment_intent_id || booking.stripe_payment_intent_id);
+      const isStripeDeposit =
+        target.payment_method === 'Stripe' ||
+        target.capture_method === 'manual' ||
+        !!target.stripe_payment_intent_id ||
+        booking.deposit_status === 'authorized' ||
+        booking.deposit_status === 'captured';
 
       if (isStripeDeposit) {
-        const depositPi = target.stripe_payment_intent_id || booking.stripe_payment_intent_id;
+        let depositPi: string | null = target.stripe_payment_intent_id || booking.stripe_payment_intent_id || null;
+        if (!depositPi) {
+          const { data: tx } = await supabase
+            .from('stripe_transactions')
+            .select('payment_intent_id')
+            .eq('booking_id', booking.id)
+            .eq('reason', 'Cauzione Danni')
+            .in('status', ['pending', 'authorized', 'processing'])
+            .order('created_at', { ascending: false })
+            .limit(1)
+            .maybeSingle();
+          depositPi = tx?.payment_intent_id || null;
+        }
+        if (!depositPi) {
+          toast.error("Nessuna pre-autorizzazione Stripe collegata a questa cauzione", { id: 'confirmPay' });
+          return;
+        }
         if (!window.confirm("Stai per ADDEBITARE realmente la cauzione alla carta dell'ospite (es. per danni). Normalmente la cauzione viene solo autorizzata e rilasciata a fine soggiorno. Confermi l'addebito?")) return;
         toast.loading("Addebito cauzione in corso...", { id: 'confirmPay' });
         const { data } = await supabase.auth.getSession();
@@ -290,10 +316,35 @@ export default function BookingFinancials({ booking: initialBooking, onBookingUp
 
   const handleReturnDeposit = async (payment: any) => {
     const bookingId = booking.id;
-    // PaymentIntent della cauzione: dalla voce Prima Nota (collegamento esplicito) o dalla booking (pre-autorizzazione)
-    const depositPi: string | null = payment.stripe_payment_intent_id || booking.stripe_payment_intent_id || null;
-    const isPreAuth = booking.deposit_status === "authorized" || payment.status === "scheduled" || payment.capture_method === "manual";
-    if (depositPi && isPreAuth) {
+    const isStripeDeposit =
+      payment.payment_method === "Stripe" ||
+      payment.capture_method === "manual" ||
+      !!payment.stripe_payment_intent_id ||
+      booking.deposit_status === "authorized" ||
+      booking.deposit_status === "pending";
+
+    if (isStripeDeposit) {
+      // Il PaymentIntent della cauzione può non essere sulla voce Prima Nota (né sulla booking):
+      // la cauzione creata da prenotazione vive solo in stripe_transactions. Recuperalo da lì.
+      let depositPi: string | null = payment.stripe_payment_intent_id || booking.stripe_payment_intent_id || null;
+      if (!depositPi) {
+        const { data: tx } = await supabase
+          .from("stripe_transactions")
+          .select("payment_intent_id")
+          .eq("booking_id", bookingId)
+          .eq("reason", "Cauzione Danni")
+          .in("status", ["pending", "authorized", "processing"])
+          .order("created_at", { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        depositPi = tx?.payment_intent_id || null;
+      }
+
+      if (!depositPi) {
+        toast.error("Nessuna pre-autorizzazione Stripe collegata a questa cauzione", { id: "ret" });
+        return;
+      }
+
       if (!confirm("Rilasciare la cauzione? La pre-autorizzazione Stripe verrà annullata (nessun addebito) e la voce verrà rimossa.")) return;
       toast.loading("Rilascio pre-autorizzazione...", { id: "ret" });
       const { data } = await supabase.auth.getSession();
@@ -302,7 +353,11 @@ export default function BookingFinancials({ booking: initialBooking, onBookingUp
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${data.session?.access_token}` },
         body: JSON.stringify({ action: "release", payment_intent_id: depositPi, booking_id: bookingId }),
       });
-      if (!res.ok) { toast.error("Errore rilascio", { id: "ret" }); return; }
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        toast.error(err.error || "Errore rilascio", { id: "ret" });
+        return;
+      }
       // La route rimuove la voce cauzione dalla Prima Nota; per sicurezza rimuoviamo anche questa se ancora presente
       await supabase.from("cash_transactions").delete().eq("id", payment.id).eq("status", "scheduled");
       toast.success("Cauzione rilasciata: nessun addebito!", { id: "ret" });
@@ -310,24 +365,24 @@ export default function BookingFinancials({ booking: initialBooking, onBookingUp
       onBookingUpdate?.();
       return;
     }
-    {
-      if (!confirm("Registrare l'uscita di cassa per la restituzione della cauzione?")) return;
-      toast.loading("Registrazione...", { id: "ret" });
-      const { error } = await supabase.from("cash_transactions").insert({
-        organization_id: booking.organization_id,
-        property_id: booking.property_id,
-        booking_id: bookingId,
-        amount: -Math.abs(payment.amount),
-        status: "confirmed",
-        payment_method: "Contante",
-        reason: "Restituzione Cauzione",
-        transaction_type: "expense",
-        notes: "Cauzione restituita al check-out",
-      });
-      if (error) { toast.error("Errore registrazione", { id: "ret" }); return; }
-      await supabase.from("cash_transactions").update({ status: "completed" }).eq("id", payment.id);
-      toast.success("Uscita registrata!", { id: "ret" });
-    }
+
+    // Cauzione contante o non-Stripe: uscita di cassa
+    if (!confirm("Registrare l'uscita di cassa per la restituzione della cauzione?")) return;
+    toast.loading("Registrazione...", { id: "ret" });
+    const { error } = await supabase.from("cash_transactions").insert({
+      organization_id: booking.organization_id,
+      property_id: booking.property_id,
+      booking_id: bookingId,
+      amount: -Math.abs(payment.amount),
+      status: "confirmed",
+      payment_method: "Contante",
+      reason: "Restituzione Cauzione",
+      transaction_type: "expense",
+      notes: "Cauzione restituita al check-out",
+    });
+    if (error) { toast.error("Errore registrazione", { id: "ret" }); return; }
+    await supabase.from("cash_transactions").update({ status: "completed" }).eq("id", payment.id);
+    toast.success("Uscita registrata!", { id: "ret" });
     fetchPayments();
   };
 

@@ -69,7 +69,23 @@ export async function POST(req: NextRequest) {
       }
       // La cauzione incassata diventa un incasso reale: allinea transazione Stripe e voce Prima Nota
       await supabase.from("stripe_transactions").update({ status: "succeeded", paid_at: new Date().toISOString() }).eq("payment_intent_id", payment_intent_id);
+      // Allinea la voce Prima Nota: per PI o, se creata da prenotazione (senza stripe_payment_intent_id), per booking
       await supabase.from("cash_transactions").update({ status: "confirmed" }).eq("reason", "Cauzione Danni").eq("status", "scheduled").eq("stripe_payment_intent_id", payment_intent_id);
+      const { data: capTx } = await supabase
+        .from("stripe_transactions")
+        .select("booking_id")
+        .eq("payment_intent_id", payment_intent_id)
+        .maybeSingle();
+      const capBookingId = booking_id || capTx?.booking_id;
+      if (capBookingId) {
+        await supabase
+          .from("cash_transactions")
+          .update({ status: "confirmed" })
+          .eq("booking_id", capBookingId)
+          .eq("reason", "Cauzione Danni")
+          .eq("status", "scheduled")
+          .eq("payment_method", "Stripe");
+      }
 
       return NextResponse.json({ status: pi.status });
     }
@@ -78,11 +94,28 @@ export async function POST(req: NextRequest) {
       if (!payment_intent_id) return NextResponse.json({ error: "payment_intent_id richiesto" }, { status: 400 });
       const pi = await releasePreAuth(payment_intent_id);
 
-      if (booking_id) {
-        await supabase.from("bookings").update({ deposit_status: "released" }).eq("id", booking_id);
+      // Rilascio: cancella la voce Prima Nota della cauzione (nessun movimento di denaro).
+      // La voce creata da prenotazione può non avere stripe_payment_intent_id valorizzato:
+      // viene rimossa tramite booking_id (dallo stripe_transactions collegata o dal body).
+      const { data: linkedTx } = await supabase
+        .from("stripe_transactions")
+        .select("booking_id")
+        .eq("payment_intent_id", payment_intent_id)
+        .maybeSingle();
+      const linkedBookingId = booking_id || linkedTx?.booking_id;
+      if (linkedBookingId) {
+        await supabase.from("bookings").update({ deposit_status: "released" }).eq("id", linkedBookingId);
       }
       await supabase.from("stripe_transactions").update({ status: "cancelled" }).eq("payment_intent_id", payment_intent_id);
-      // Rilascio: cancella la voce Prima Nota della cauzione (nessun movimento di denaro)
+      if (linkedBookingId) {
+        await supabase
+          .from("cash_transactions")
+          .delete()
+          .eq("booking_id", linkedBookingId)
+          .eq("reason", "Cauzione Danni")
+          .eq("status", "scheduled")
+          .eq("payment_method", "Stripe");
+      }
       await supabase.from("cash_transactions").delete().eq("reason", "Cauzione Danni").eq("status", "scheduled").eq("stripe_payment_intent_id", payment_intent_id);
 
       return NextResponse.json({ status: pi.status });

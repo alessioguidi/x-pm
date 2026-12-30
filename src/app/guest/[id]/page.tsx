@@ -221,9 +221,15 @@ function GuestPortalPage({ bookingId }: { bookingId: string }) {
   const isCautionStripe = (p: any) => p.payment_method === "Stripe" || p.capture_method === "manual";
   const cautionStripePending = cautionPayments.some(p => isCautionStripe(p) && !p.authorized);
   const cautionCashPending = cautionPayments.some(p => !isCautionStripe(p) && !p.authorized);
-  const depositClosed = depositStatus === "authorized" || depositStatus === "captured" || depositStatus === "released" || depositStatus === "cancelled";
-  // Cauzione "ok": nessuna cauzione richiesta, oppure chiusa/autorizzata, oppure già gestita come cassa
-  const depositAuthorized = !hasDepositDue || depositClosed;
+  const depositClosed = depositStatus === "authorized" || depositStatus === "captured";
+  const depositReleased = depositStatus === "released" || depositStatus === "cancelled";
+  // Cauzione "ok": nessuna cauzione richiesta, oppure autorizzata/incassata, oppure cassa già gestita.
+  // Se invece esiste una pre-autorizzazione Stripe del portale in attesa di autorizzazione, la cauzione
+  // resta "aperta" anche se il deposit_status è un residuo (es. "released" di una cauzione precedente):
+  // altrimenti il cliente non vedrebbe il pulsante Autorizza e le info casa resterebbero sbloccate.
+  const depositAuthorized = cautionStripePending
+    ? false
+    : (!hasDepositDue || depositClosed || depositReleased || cautionCashPending);
   // Se c'è una cauzione contante in attesa, la cauzione non è un impegno ma un incasso all'arrivo:
   // non blocca l'accesso ai dati casa (solo i pagamenti reali bloccano).
   const cautionCashOnly = !cautionStripePending && cautionCashPending;
